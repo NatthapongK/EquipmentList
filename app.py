@@ -2987,6 +2987,60 @@ def clear_inspection_widget_state():
 # =====================================================================
 #  ROLE 1: ADMIN VIEW (FULL ACCESS TO ALL 7 MODULES)
 # =====================================================================
+# ---------- ลิ้นชัก: ช่วง 17:00-08:00 ต้องยืนยันรหัสผ่านแอดมินก่อนเปิด ----------
+DRAWER_NIGHT_START_HOUR = 17  # ตั้งแต่ 17:00
+DRAWER_NIGHT_END_HOUR = 8     # ถึง 08:00 (ไม่รวม 08:00:00)
+
+def is_drawer_restricted(now=None):
+    h = (now or get_now_th()).hour
+    return h >= DRAWER_NIGHT_START_HOUR or h < DRAWER_NIGHT_END_HOUR
+
+def verify_admin_password(pw):
+    try:
+        real = st.secrets["admin"]["password"]
+    except Exception:
+        real = "admin"
+    return secrets.compare_digest(str(pw or ""), str(real))
+
+def _servo_send_open(origin, verified_night=False):
+    """ส่งคำสั่งเปิดลิ้นชัก + บันทึกประวัติ (ใช้ร่วมกันทุกปุ่มเปิด)"""
+    iot_mgr.publish(cfg_iot["topic_servo_cmd"], "UP")
+    log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+    tag = " (ยืนยันรหัสช่วงกลางคืน)" if verified_night else ""
+    db.iot_logs.insert_one({
+        "datetime": get_now_str(), "system": "SERVO",
+        "location": "Admin Remote", "status": "UP",
+        "raw": f"Admin {st.session_state.username} sent UP [{origin}]{tag}"
+    })
+    st.session_state["servo_cmd"] = {"target": "UP", "ts": time.time()}
+
+_dialog = getattr(st, "dialog", None) or (lambda *a, **k: (lambda f: f))
+
+@_dialog("🔐 ยืนยันรหัสผ่านแอดมิน")
+def servo_night_password_dialog():
+    st.warning("🌙 ช่วง 17:00–08:00 น. ต้องใส่รหัสผ่านแอดมินก่อนเปิดลิ้นชัก")
+    pw = st.text_input("รหัสผ่านแอดมิน", type="password", key="servo_night_pw")
+    origin = st.session_state.get("_servo_pw_origin", "drawer")
+    c1, c2 = st.columns(2)
+    if c1.button("🔓 ยืนยันและเปิดลิ้นชัก", type="primary", use_container_width=True, key="servo_night_ok"):
+        if verify_admin_password(pw):
+            _servo_send_open(origin, verified_night=True)
+            done("ยืนยันรหัสแล้ว ส่งคำสั่ง OPEN เรียบร้อย")
+        else:
+            log_audit("DRAWER_NIGHT_OPEN_DENIED", "MQTT", detail=f"wrong password by {st.session_state.username}")
+            st.error("❌ รหัสผ่านไม่ถูกต้อง ไม่สามารถเปิดลิ้นชักได้")
+    if c2.button("ยกเลิก", use_container_width=True, key="servo_night_cancel"):
+        st.rerun()
+
+def request_servo_open(origin):
+    """คืน True ถ้าเปิดได้เลย (กลางวัน) / False ถ้าต้องยืนยันรหัสก่อน (ระบบจะเปิด dialog ให้เอง)"""
+    if is_drawer_restricted():
+        st.session_state["_servo_pw_origin"] = origin
+        servo_night_password_dialog()
+        return False
+    _servo_send_open(origin)
+    return True
+
 # ---------- แท็บตรวจสอบอุปกรณ์ของช่าง: ครอบเป็น fragment ----------
 # เมื่อช่างพิมพ์/เลือกในรายการ จะรันเฉพาะส่วนนี้ ไม่รันทั้งหน้าใหม่ (ลดอาการหน่วง/แลค)
 _fragment = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None) or (lambda f: f)
@@ -3388,11 +3442,11 @@ if st.session_state.role == ROLE_ADMIN:
 
         st.markdown("#### ⚡ แผงควบคุมด่วน (Quick Hardware & System Controls)")
         qa1, qa2, qa3, qa4, qa5 = st.columns(5)
-        if qa1.button("🔓 เปิดลิ้นชัก (OPEN)", type="primary", use_container_width=True):
-            iot_mgr.publish(cfg_iot["topic_servo_cmd"], "UP")
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            st.toast("ส่งคำสั่ง UP ไปที่ esp8266/servo แล้ว", icon="🔓")
-            st.rerun()
+        if qa1.button("🔓 เปิดลิ้นชัก (OPEN)", type="primary", use_container_width=True,
+                      help="ช่วง 17:00–08:00 น. ต้องใส่รหัสผ่านแอดมิน"):
+            if request_servo_open("overview"):
+                st.toast("ส่งคำสั่ง UP ไปที่ esp8266/servo แล้ว", icon="🔓")
+                st.rerun()
         if qa2.button("🔒 ล็อกลิ้นชัก (LOCK)", use_container_width=True):
             iot_mgr.publish(cfg_iot["topic_servo_cmd"], "DOWN")
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
@@ -3961,16 +4015,11 @@ if st.session_state.role == ROLE_ADMIN:
                            f"(ครบ {SERVO_AUTO_LOCK_SECONDS // 60} นาที) · ตัวเลขอ้างอิงตอนโหลดหน้า รีเฟรชเพื่ออัปเดต")
 
             b_up, b_down = st.columns(2)
+            if is_drawer_restricted():
+                st.caption("🌙 ช่วง 17:00–08:00 น. การเปิดลิ้นชักต้องใส่รหัสผ่านแอดมินทุกครั้ง")
             if b_up.button("🔓 สั่งเปิดลิ้นชัก (OPEN)", type="primary", use_container_width=True):
-                iot_mgr.publish(cfg_iot["topic_servo_cmd"], "UP")
-                log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-                db.iot_logs.insert_one({
-                    "datetime": get_now_str(), "system": "SERVO",
-                    "location": "Admin Remote", "status": "UP",
-                    "raw": f"Admin {st.session_state.username} sent UP"
-                })
-                st.session_state["servo_cmd"] = {"target": "UP", "ts": time.time()}
-                done("ส่งคำสั่ง OPEN (หมุนเซอร์โวไปที่ 0°) เรียบร้อยแล้ว!")
+                if request_servo_open("drawer"):
+                    done("ส่งคำสั่ง OPEN (หมุนเซอร์โวไปที่ 0°) เรียบร้อยแล้ว!")
 
             if b_down.button("🔒 สั่งล็อก/ปิดลิ้นชัก (LOCK)", use_container_width=True):
                 iot_mgr.publish(cfg_iot["topic_servo_cmd"], "DOWN")
