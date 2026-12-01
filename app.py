@@ -746,7 +746,9 @@ def shift_alert_loop(token, group_id):
             pass
 
 @st.cache_resource
-def get_iot_manager():
+def get_iot_manager(schema_version=""):
+    # schema_version เปลี่ยนเมื่อโครงสร้างคลาสเปลี่ยน -> Streamlit สร้าง instance ใหม่ ไม่ใช้ของเก่าที่ค้างใน memory
+
     mgr = CentralIoTManager()
     mgr.connect()
     threading.Thread(target=mgr._auto_lock_loop, name="servo-auto-lock", daemon=True).start()
@@ -755,7 +757,7 @@ def get_iot_manager():
                      name="shift-alert", daemon=True).start()
     return mgr
 
-iot_mgr = get_iot_manager()
+iot_mgr = get_iot_manager("fire-device-status-v2")
 
 # =====================================================================
 #  GROWATT SPF5000ES CLOUD FETCHER & GOOGLE SHEETS SYNC (ADMIN ONLY)
