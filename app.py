@@ -3000,12 +3000,18 @@ XL_QUALITY_MINIMUM = 1
 MSO_AUTOMATION_DISABLE = 3  # ปิดมาโครตอนเปิดไฟล์
 
 def excel_pdf_available():
+    """ตรวจว่าพร้อมแปลง: ต้องเป็น Windows, มี pywin32 และติดตั้ง Microsoft Excel แล้ว คืน (พร้อมไหม, ข้อความ)"""
     try:
         import pythoncom  # noqa: F401
         import win32com.client  # noqa: F401
-        return True, ""
     except Exception as e:
-        return False, str(e)
+        return False, f"ยังไม่ได้ติดตั้ง pywin32 ในสภาพแวดล้อมที่รันแอป ({e})"
+    try:
+        import winreg
+        winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "Excel.Application\\CLSID")
+    except Exception:
+        return False, "ไม่พบ Microsoft Excel บนเครื่องนี้"
+    return True, ""
 
 def convert_excel_to_pdf(src_path, quality):
     """เปิดไฟล์ด้วย Excel แล้วส่งออก PDF (ทุกชีตที่มองเห็น ตาม Print Area ที่ตั้งไว้) คืน (path PDF | None, ข้อความ)"""
@@ -3041,8 +3047,9 @@ def convert_excel_to_pdf(src_path, quality):
 def render_excel_pdf_tool(key_prefix):
     ok, why = excel_pdf_available()
     if not ok:
-        st.warning("เครื่องที่รันแอปนี้ยังแปลง Excel ไม่ได้ ต้องเป็น Windows, ติดตั้ง Microsoft Excel และรัน `pip install pywin32` "
-                   f"(รายละเอียด: {why})")
+        st.warning(f"แปลง Excel ยังไม่พร้อม: {why}\n\n"
+                   "วิธีแก้: เปิด Command Prompt ในโฟลเดอร์แอป แล้วรัน `python -m pip install pywin32` "
+                   "จากนั้นปิดและเปิดแอป Streamlit ใหม่")
         return
     files = st.file_uploader("เลือกไฟล์ Excel (ทุกชีตจะรวมเป็น PDF ไฟล์เดียวต่อหนึ่งไฟล์)", type=EXCEL_PDF_EXTS,
                              accept_multiple_files=True, key=f"{key_prefix}_files")
