@@ -9,7 +9,9 @@ import html as _html
 import re
 import io
 import os
+import shutil
 import ssl
+import tempfile
 import time
 import json
 import hashlib
@@ -2987,6 +2989,91 @@ def clear_inspection_widget_state():
 # =====================================================================
 #  ROLE 1: ADMIN VIEW (FULL ACCESS TO ALL 7 MODULES)
 # =====================================================================
+_dialog = getattr(st, "dialog", None) or (lambda *a, **k: (lambda f: f))
+
+# ---------- แปลง Excel -> PDF (ทุกชีตรวมเป็นไฟล์เดียว) ด้วย Microsoft Excel ----------
+# ใช้ได้เมื่อแอปรันบน Windows ที่ติดตั้ง Microsoft Excel และ pip install pywin32 แล้วเท่านั้น
+EXCEL_PDF_EXTS = ["xlsm", "xlsx", "xlsb", "xls"]
+XL_TYPE_PDF = 0
+XL_QUALITY_STANDARD = 0
+XL_QUALITY_MINIMUM = 1
+MSO_AUTOMATION_DISABLE = 3  # ปิดมาโครตอนเปิดไฟล์
+
+def excel_pdf_available():
+    try:
+        import pythoncom  # noqa: F401
+        import win32com.client  # noqa: F401
+        return True, ""
+    except Exception as e:
+        return False, str(e)
+
+def convert_excel_to_pdf(src_path, quality):
+    """เปิดไฟล์ด้วย Excel แล้วส่งออก PDF (ทุกชีตที่มองเห็น ตาม Print Area ที่ตั้งไว้) คืน (path PDF | None, ข้อความ)"""
+    import pythoncom
+    import win32com.client as win32
+    out = os.path.splitext(src_path)[0] + ".pdf"
+    pythoncom.CoInitialize()
+    excel, wb = None, None
+    try:
+        excel = win32.DispatchEx("Excel.Application")  # อินสแตนซ์ใหม่ ไม่ยุ่งกับ Excel ที่เปิดอยู่
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        excel.AutomationSecurity = MSO_AUTOMATION_DISABLE
+        wb = excel.Workbooks.Open(os.path.abspath(src_path), UpdateLinks=0, ReadOnly=True)
+        wb.ExportAsFixedFormat(Type=XL_TYPE_PDF, Filename=out, Quality=quality,
+                               IncludeDocProperties=True, IgnorePrintAreas=False, OpenAfterPublish=False)
+        return out, "สำเร็จ"
+    except Exception as e:
+        return None, f"แปลงไม่สำเร็จ: {e}"
+    finally:
+        try:
+            if wb is not None:
+                wb.Close(SaveChanges=False)
+        except Exception:
+            pass
+        try:
+            if excel is not None:
+                excel.Quit()
+        except Exception:
+            pass
+        pythoncom.CoUninitialize()
+
+def render_excel_pdf_tool(key_prefix):
+    ok, why = excel_pdf_available()
+    if not ok:
+        st.warning("เครื่องที่รันแอปนี้ยังแปลง Excel ไม่ได้ ต้องเป็น Windows, ติดตั้ง Microsoft Excel และรัน `pip install pywin32` "
+                   f"(รายละเอียด: {why})")
+        return
+    files = st.file_uploader("เลือกไฟล์ Excel (ทุกชีตจะรวมเป็น PDF ไฟล์เดียวต่อหนึ่งไฟล์)", type=EXCEL_PDF_EXTS,
+                             accept_multiple_files=True, key=f"{key_prefix}_files")
+    small = st.checkbox("ไฟล์เล็ก (คุณภาพลดลง)", key=f"{key_prefix}_small")
+    if st.button("📄 แปลงเป็น PDF", type="primary", key=f"{key_prefix}_go", disabled=not files):
+        quality = XL_QUALITY_MINIMUM if small else XL_QUALITY_STANDARD
+        results = []
+        tmp = tempfile.mkdtemp(prefix="xl2pdf_")
+        try:
+            with st.spinner("กำลังแปลงด้วย Microsoft Excel (ไฟล์ใหญ่อาจใช้เวลาหลายนาที)..."):
+                for f in files:
+                    src = os.path.join(tmp, os.path.basename(f.name))
+                    with open(src, "wb") as fh:
+                        fh.write(f.getbuffer())
+                    pdf, msg = convert_excel_to_pdf(src, quality)
+                    if pdf:
+                        with open(pdf, "rb") as fh:
+                            results.append((os.path.basename(pdf), fh.read()))
+                    else:
+                        st.error(f"{f.name}: {msg}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        st.session_state[f"{key_prefix}_results"] = results
+    for i, (name, data) in enumerate(st.session_state.get(f"{key_prefix}_results", [])):
+        st.download_button(f"📥 ดาวน์โหลด {name}", data=data, file_name=name, mime="application/pdf",
+                           key=f"{key_prefix}_dl_{i}")
+
+@_dialog("📄 แปลง Excel → PDF")
+def excel_pdf_dialog():
+    render_excel_pdf_tool("qa_xl")
+
 # ---------- ลิ้นชัก: ช่วง 17:00-08:00 ต้องยืนยันรหัสผ่านแอดมินก่อนเปิด ----------
 DRAWER_NIGHT_START_HOUR = 17  # ตั้งแต่ 17:00
 DRAWER_NIGHT_END_HOUR = 8     # ถึง 08:00 (ไม่รวม 08:00:00)
@@ -3452,13 +3539,9 @@ if st.session_state.role == ROLE_ADMIN:
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
             st.toast("ส่งคำสั่ง DOWN ไปที่ esp8266/servo แล้ว", icon="🔒")
             st.rerun()
-        if qa3.button("💧 เช็กสถานะปั๊มน้ำ", help="ส่งคำสั่ง CheckClients เพื่ออ่านสถานะปั๊มน้ำ", use_container_width=True):
-            iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            st.toast("ส่งคำสั่ง CheckClients แล้ว", icon="💧")
-            st.rerun()
+        if qa3.button("📄 แปลง Excel → PDF", help="แปลงไฟล์ Excel ทุกชีตเป็น PDF ไฟล์เดียว (ต้องใช้ Microsoft Excel บนเครื่องที่รันแอป)",
+                      use_container_width=True):
+            excel_pdf_dialog()
         if qa4.button("⚡ สั่ง Reset Relay ไฟไหม้", use_container_width=True):
             iot_mgr.publish(cfg_iot["topic_fire_relay"], "reset")
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
@@ -4350,13 +4433,14 @@ if st.session_state.role == ROLE_ADMIN:
     # -----------------------------------------------------------------
     elif selected_admin_module.startswith("⚙️ 7."):
         st.subheader("⚙️ ตั้งค่าระบบ, เครือข่ายฮาร์ดแวร์ IoT และบัญชีช่าง")
-        set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6 = st.tabs([
+        set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6, set_tab7 = st.tabs([
             "🔧 7.1 เกณฑ์แจ้งเตือน & โควต้าตรวจประจำวัน",
             "👷 7.2 จัดการบัญชีช่าง",
             "📡 7.3 ตั้งค่า IoT",
             "🖥️ 7.4 MQTT Live",
             "📜 7.5 Audit Log",
-            "🗄️ 7.6 สำรอง/กู้คืนข้อมูล"
+            "🗄️ 7.6 สำรอง/กู้คืนข้อมูล",
+            "📄 7.7 แปลง Excel → PDF"
         ])
 
         with set_tab1:
@@ -4667,6 +4751,11 @@ if st.session_state.role == ROLE_ADMIN:
                 st.dataframe(audit_df, use_container_width=True, hide_index=True)
             else:
                 st.info("ยังไม่มีประวัติการกระทำ")
+
+        with set_tab7:
+            st.markdown("#### 📄 แปลงไฟล์ Excel (.xlsm / .xlsx) เป็น PDF")
+            st.caption("ใช้ Microsoft Excel ตัวจริงส่งออก PDF จึงได้ผลเหมือนกด File > Export > Create PDF (ภาพ ขอบเขตการพิมพ์ และฟอนต์ไทยคงเดิม) มาโครถูกปิดระหว่างเปิดไฟล์")
+            render_excel_pdf_tool("set7")
 
         with set_tab6:
             st.markdown("#### 🗄️ ส่งออกข้อมูลสำรอง")
