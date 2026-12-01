@@ -9,10 +9,7 @@ import html as _html
 import re
 import io
 import os
-import shutil
 import ssl
-import sys
-import tempfile
 import time
 import json
 import hashlib
@@ -75,6 +72,7 @@ DEFAULT_IOT_CONFIG = {
     "topic_servo_cmd": "esp8266/servo", "topic_servo_status": "esp8266/servo/status",
     "topic_water": "Water alarm", "topic_check_clients": "CheckClients",
     "topic_fire": "Firealarm", "topic_fire_relay": "nodemcu/control/relay",
+    "topic_fire_status": "esp32/fire/status", "fire_client_id": "ESP32_LINE_RESET_Client",
     "line_token": "", "line_group_id": "", "growatt_user": "",
     "growatt_pass": "", "growatt_sn": "", "google_webapp_url": "",
 }
@@ -348,7 +346,7 @@ def get_iot_config():
     except (TypeError, ValueError):
         cfg["mqtt_port"] = 8883
     # Public topic names may be changed in settings; never load credentials from MongoDB.
-    for key in ("topic_servo_cmd", "topic_servo_status", "topic_water", "topic_check_clients", "topic_fire", "topic_fire_relay"):
+    for key in ("topic_servo_cmd", "topic_servo_status", "topic_water", "topic_check_clients", "topic_fire", "topic_fire_relay", "topic_fire_status", "fire_client_id"):
         saved = get_settings_val(f"iot_{key}", None)
         if saved not in (None, "None", ""):
             cfg[key] = saved
@@ -385,6 +383,8 @@ class CentralIoTManager:
         self.lock = threading.Lock()
         self.servo_open_since = None   # เวลา (epoch) ที่ลิ้นชักเริ่มเปิด ใช้นับเวลาล็อกอัตโนมัติ
         self.servo_cmd_topic = "esp8266/servo"
+        self.fire_status_topic = "esp32/fire/status"
+        self.fire_client_id = "ESP32_LINE_RESET_Client"
         self.connected = False
         self.last_connect_err = ""
         self.client = None
@@ -400,6 +400,9 @@ class CentralIoTManager:
         self.water_last_msg = "พร้อมทำงาน (Ready)"
         self.fire_status = "CLEAR"
         self.fire_location = "- (ระบบปกติ)"
+        self.fire_dev_state = "UNKNOWN"   # สถานะที่ ESP32 รายงาน: ONLINE / OFFLINE
+        self.fire_dev_last = 0.0          # เวลาที่ได้รับ heartbeat ล่าสุด (epoch)
+        self.fire_dev_client = ""         # client_id ที่ ESP32 แจ้งมา
         self.fire_zones = {
             "A": "NORMAL", "B": "NORMAL", "C": "NORMAL", "D": "NORMAL",
             "CLUB": "NORMAL", "LIBRARY": "NORMAL", "ST": "NORMAL", "UNKNOWN": "NORMAL"
@@ -412,6 +415,30 @@ class CentralIoTManager:
             self.raw_mqtt_feed.insert(0, {"datetime": now_s, "topic": topic, "message": msg})
             if len(self.raw_mqtt_feed) > 150:
                 self.raw_mqtt_feed.pop()
+
+    def handle_fire_device_status(self, msg):
+        """ESP32 ส่งสถานะ JSON เช่น {"client":"ESP32_LINE_RESET_Client","state":"ONLINE"}; รับเฉพาะ client_id ที่ตั้งไว้"""
+        try:
+            data = json.loads(msg)
+            client = str(data.get("client", ""))
+            state = str(data.get("state", "")).upper()
+        except Exception:
+            return  # ข้อความที่อ่านไม่ได้ ไม่นับ
+        if client != self.fire_client_id or state not in ("ONLINE", "OFFLINE"):
+            return
+        with self.lock:
+            prev = self.fire_dev_state
+            self.fire_dev_state = state
+            self.fire_dev_client = client
+            self.fire_dev_last = time.time()
+        if prev != state:
+            self.log_to_db("FIRE_DEVICE", client, state, msg)
+
+    def fire_device_online(self, max_age=90):
+        """ออนไลน์ = MQTT เชื่อมต่ออยู่ + ESP32 แจ้ง ONLINE + heartbeat ล่าสุดไม่เกิน max_age วินาที"""
+        with self.lock:
+            fresh = (time.time() - self.fire_dev_last) <= max_age
+            return bool(self.connected and self.fire_dev_state == "ONLINE" and fresh)
 
     def log_to_db(self, system_name, location, status, raw_msg=""):
         try:
@@ -484,6 +511,10 @@ class CentralIoTManager:
                     break
             return
 
+        if t_low == self.fire_status_topic.lower():
+            self.handle_fire_device_status(msg)
+            return
+
         if t_low in ["firealarm", "fire_alarm"] or "firealarm" in t_low:
             if any(w in msg_up for w in ["RESET", "CLEAR", "NORMAL"]) or "สถานะปกติ" in msg:
                 with self.lock:
@@ -521,6 +552,8 @@ class CentralIoTManager:
             return False
         cfg = get_iot_config()
         self.servo_cmd_topic = cfg["topic_servo_cmd"]
+        self.fire_status_topic = cfg.get("topic_fire_status", "esp32/fire/status")
+        self.fire_client_id = cfg.get("fire_client_id", "ESP32_LINE_RESET_Client")
         try:
             if self.client:
                 try:
@@ -554,6 +587,7 @@ class CentralIoTManager:
                         ("FireAlarm", 0),
                         ("fire_alarm", 0),
                         (cfg["topic_fire_relay"], 0),
+                        (cfg["topic_fire_status"], 0),
                     ])
                 else:
                     self.connected = False
@@ -2992,107 +3026,6 @@ def clear_inspection_widget_state():
 # =====================================================================
 _dialog = getattr(st, "dialog", None) or (lambda *a, **k: (lambda f: f))
 
-# ---------- แปลง Excel -> PDF (ทุกชีตรวมเป็นไฟล์เดียว) ด้วย Microsoft Excel ----------
-# ใช้ได้เมื่อแอปรันบน Windows ที่ติดตั้ง Microsoft Excel และ pip install pywin32 แล้วเท่านั้น
-EXCEL_PDF_EXTS = ["xlsm", "xlsx", "xlsb", "xls"]
-XL_TYPE_PDF = 0
-XL_QUALITY_STANDARD = 0
-XL_QUALITY_MINIMUM = 1
-MSO_AUTOMATION_DISABLE = 3  # ปิดมาโครตอนเปิดไฟล์
-
-def excel_pdf_available():
-    """ตรวจว่าพร้อมแปลง: ต้องเป็น Windows, มี pywin32 และติดตั้ง Microsoft Excel แล้ว คืน (พร้อมไหม, ข้อความ)"""
-    try:
-        import pythoncom  # noqa: F401
-        import win32com.client  # noqa: F401
-    except Exception as e:
-        return False, f"ยังไม่ได้ติดตั้ง pywin32 ในสภาพแวดล้อมที่รันแอป ({e})"
-    try:
-        import winreg
-        winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "Excel.Application\\CLSID")
-    except Exception:
-        return False, "ไม่พบ Microsoft Excel บนเครื่องนี้"
-    return True, ""
-
-def convert_excel_to_pdf(src_path, quality):
-    """เปิดไฟล์ด้วย Excel แล้วส่งออก PDF (ทุกชีตที่มองเห็น ตาม Print Area ที่ตั้งไว้) คืน (path PDF | None, ข้อความ)"""
-    import pythoncom
-    import win32com.client as win32
-    out = os.path.splitext(src_path)[0] + ".pdf"
-    pythoncom.CoInitialize()
-    excel, wb = None, None
-    try:
-        excel = win32.DispatchEx("Excel.Application")  # อินสแตนซ์ใหม่ ไม่ยุ่งกับ Excel ที่เปิดอยู่
-        excel.Visible = False
-        excel.DisplayAlerts = False
-        excel.AutomationSecurity = MSO_AUTOMATION_DISABLE
-        wb = excel.Workbooks.Open(os.path.abspath(src_path), UpdateLinks=0, ReadOnly=True)
-        wb.ExportAsFixedFormat(Type=XL_TYPE_PDF, Filename=out, Quality=quality,
-                               IncludeDocProperties=True, IgnorePrintAreas=False, OpenAfterPublish=False)
-        return out, "สำเร็จ"
-    except Exception as e:
-        return None, f"แปลงไม่สำเร็จ: {e}"
-    finally:
-        try:
-            if wb is not None:
-                wb.Close(SaveChanges=False)
-        except Exception:
-            pass
-        try:
-            if excel is not None:
-                excel.Quit()
-        except Exception:
-            pass
-        pythoncom.CoUninitialize()
-
-def convert_excel_with_excel(data, suffix, quality):
-    """แปลงด้วย Microsoft Excel (ผลตรงกับ Export PDF ของ Excel ที่สุด) คืน bytes ของ PDF"""
-    tmp = tempfile.mkdtemp(prefix="xl2pdf_xl_")
-    try:
-        src = os.path.join(tmp, f"input{suffix}")
-        with open(src, "wb") as fh:
-            fh.write(data)
-        pdf, msg = convert_excel_to_pdf(src, quality)
-        if not pdf:
-            raise RuntimeError(msg)
-        with open(pdf, "rb") as fh:
-            return fh.read()
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
-def render_excel_pdf_tool(key_prefix):
-    excel_ok, excel_why = excel_pdf_available()
-    if not excel_ok:
-        st.warning("ใช้แปลงไม่ได้บนเครื่องนี้\n\n"
-                   f"สาเหตุ: {excel_why}\n\n"
-                   "ฟีเจอร์นี้ต้องใช้ Microsoft Excel จึงต้องรันแอปบนเครื่อง Windows ที่ติดตั้ง Excel "
-                   "(เซิร์ฟเวอร์ Linux ใช้ไม่ได้)\n\n"
-                   f"Python ที่กำลังรันแอป: `{sys.executable}`")
-        return
-    st.caption("ตัวแปลง: Microsoft Excel")
-    files = st.file_uploader("เลือกไฟล์ Excel (ทุกชีตจะรวมเป็น PDF ไฟล์เดียวต่อหนึ่งไฟล์)", type=EXCEL_PDF_EXTS,
-                             accept_multiple_files=True, key=f"{key_prefix}_files")
-    small = st.checkbox("ไฟล์เล็ก (คุณภาพลดลง)", key=f"{key_prefix}_small")
-    if st.button("📄 แปลงเป็น PDF", type="primary", key=f"{key_prefix}_go", disabled=not files):
-        quality = XL_QUALITY_MINIMUM if small else XL_QUALITY_STANDARD
-        results = []
-        with st.spinner("กำลังแปลงด้วย Microsoft Excel (ไฟล์ใหญ่อาจใช้เวลาหลายนาที)..."):
-            for f in files:
-                suffix = os.path.splitext(f.name)[1].lower() or ".xlsm"
-                try:
-                    pdf_bytes = convert_excel_with_excel(f.getvalue(), suffix, quality)
-                    results.append((os.path.splitext(f.name)[0] + ".pdf", pdf_bytes))
-                except Exception as e:
-                    st.error(f"{f.name}: {e}")
-        st.session_state[f"{key_prefix}_results"] = results
-    for i, (name, data) in enumerate(st.session_state.get(f"{key_prefix}_results", [])):
-        st.download_button(f"📥 ดาวน์โหลด {name}", data=data, file_name=name, mime="application/pdf",
-                           key=f"{key_prefix}_dl_{i}")
-
-@_dialog("📄 แปลง Excel → PDF")
-def excel_pdf_dialog():
-    render_excel_pdf_tool("qa_xl")
-
 # ---------- ลิ้นชัก: ช่วง 17:00-08:00 ต้องยืนยันรหัสผ่านแอดมินก่อนเปิด ----------
 DRAWER_NIGHT_START_HOUR = 17  # ตั้งแต่ 17:00
 DRAWER_NIGHT_END_HOUR = 8     # ถึง 08:00 (ไม่รวม 08:00:00)
@@ -3457,8 +3390,13 @@ if st.session_state.role == ROLE_ADMIN:
     cfg_iot = get_iot_config()
     mqtt_cls = "ok" if iot_mgr.connected else "bad"
     mqtt_txt = "MQTT: ONLINE" if iot_mgr.connected else "MQTT: OFFLINE"
-    fire_cls = "bad" if iot_mgr.fire_status == "ALERT" else "ok"
-    fire_txt = f"FIRE: {iot_mgr.fire_status}"
+    _fire_online = iot_mgr.fire_device_online()
+    if not _fire_online:
+        fire_cls, fire_txt = "bad", "FIRE: ESP32 OFFLINE"
+    elif iot_mgr.fire_status == "ALERT":
+        fire_cls, fire_txt = "bad", "FIRE: ALERT"
+    else:
+        fire_cls, fire_txt = "ok", "FIRE: CLEAR · ONLINE"
     water_alarm_cnt = sum(1 for v in iot_mgr.water_status.values() if v == "ALARM")
     water_cls = "bad" if water_alarm_cnt > 0 else "ok"
     water_txt = f"WATER ALARM: {water_alarm_cnt}" if water_alarm_cnt else "WATER: NORMAL"
@@ -3540,7 +3478,7 @@ if st.session_state.role == ROLE_ADMIN:
           </div>
           <div class="glass-kpi">
             <div class="top"><span class="lbl">ระบบอัคคีภัย & โซลาร์เซลล์</span><span class="ic-badge">☀️</span></div>
-            <div class="val">{iot_mgr.fire_status} · {soc_disp}</div>
+            <div class="val">{('OFFLINE' if not iot_mgr.fire_device_online() else iot_mgr.fire_status)} · {soc_disp}</div>
             <div class="sub">PV Input: {pv_disp}</div>
           </div>
         </div>
@@ -3558,9 +3496,13 @@ if st.session_state.role == ROLE_ADMIN:
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
             st.toast("ส่งคำสั่ง DOWN ไปที่ esp8266/servo แล้ว", icon="🔒")
             st.rerun()
-        if qa3.button("📄 แปลง Excel → PDF", help="แปลงไฟล์ Excel ทุกชีตเป็น PDF ไฟล์เดียว (ต้องใช้ Microsoft Excel บนเครื่องที่รันแอป)",
-                      use_container_width=True):
-            excel_pdf_dialog()
+        if qa3.button("💧 เช็กสถานะปั๊มน้ำ", help="ส่งคำสั่ง CheckClients เพื่ออ่านสถานะปั๊มน้ำ", use_container_width=True):
+            iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            st.toast("ส่งคำสั่ง CheckClients แล้ว", icon="💧")
+            st.rerun()
         if qa4.button("⚡ สั่ง Reset Relay ไฟไหม้", use_container_width=True):
             iot_mgr.publish(cfg_iot["topic_fire_relay"], "reset")
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
@@ -4452,14 +4394,13 @@ if st.session_state.role == ROLE_ADMIN:
     # -----------------------------------------------------------------
     elif selected_admin_module.startswith("⚙️ 7."):
         st.subheader("⚙️ ตั้งค่าระบบ, เครือข่ายฮาร์ดแวร์ IoT และบัญชีช่าง")
-        set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6, set_tab7 = st.tabs([
+        set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6 = st.tabs([
             "🔧 7.1 เกณฑ์แจ้งเตือน & โควต้าตรวจประจำวัน",
             "👷 7.2 จัดการบัญชีช่าง",
             "📡 7.3 ตั้งค่า IoT",
             "🖥️ 7.4 MQTT Live",
             "📜 7.5 Audit Log",
-            "🗄️ 7.6 สำรอง/กู้คืนข้อมูล",
-            "📄 7.7 แปลง Excel → PDF"
+            "🗄️ 7.6 สำรอง/กู้คืนข้อมูล"
         ])
 
         with set_tab1:
@@ -4770,11 +4711,6 @@ if st.session_state.role == ROLE_ADMIN:
                 st.dataframe(audit_df, use_container_width=True, hide_index=True)
             else:
                 st.info("ยังไม่มีประวัติการกระทำ")
-
-        with set_tab7:
-            st.markdown("#### 📄 แปลงไฟล์ Excel (.xlsm / .xlsx) เป็น PDF")
-            st.caption("ใช้ Microsoft Excel ตัวจริงส่งออก PDF จึงได้ผลเหมือนกด File > Export > Create PDF (ภาพ ขอบเขตการพิมพ์ และฟอนต์ไทยคงเดิม) มาโครถูกปิดระหว่างเปิดไฟล์")
-            render_excel_pdf_tool("set7")
 
         with set_tab6:
             st.markdown("#### 🗄️ ส่งออกข้อมูลสำรอง")
