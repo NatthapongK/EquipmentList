@@ -12,6 +12,7 @@ import os
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import time
@@ -3110,7 +3111,10 @@ def render_excel_pdf_tool(key_prefix):
         st.warning("ยังไม่พบตัวแปลงในเครื่องนี้\n\n"
                    f"- Microsoft Excel: {excel_why}\n"
                    "- LibreOffice: ยังไม่ได้ติดตั้ง (ดาวน์โหลดจาก libreoffice.org แล้วติดตั้งตามปกติ)\n\n"
-                   "ติดตั้งอย่างใดอย่างหนึ่งแล้วรีสตาร์ทแอป")
+                   f"Python ที่กำลังรันแอปนี้: `{sys.executable}`\n\n"
+                   "ถ้าโปรแกรม xlsm2pdf รันได้แต่แอปนี้ไม่ได้ แสดงว่าสองโปรแกรมใช้ Python คนละตัว "
+                   "ให้ติดตั้ง pywin32 ใน Python ตัวนี้ด้วยคำสั่ง `\"<path ด้านบน>\" -m pip install pywin32` "
+                   "แล้วรันแอปด้วย `\"<path ด้านบน>\" -m streamlit run app.py`")
         return
     st.caption(f"ตัวแปลงที่ใช้: {engine_label}")
     files = st.file_uploader("เลือกไฟล์ Excel (ทุกชีตจะรวมเป็น PDF ไฟล์เดียวต่อหนึ่งไฟล์)", type=EXCEL_PDF_EXTS,
