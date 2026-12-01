@@ -11,10 +11,8 @@ import io
 import os
 import shutil
 import ssl
-import subprocess
 import sys
 import tempfile
-from pathlib import Path
 import time
 import json
 import hashlib
@@ -3047,44 +3045,6 @@ def convert_excel_to_pdf(src_path, quality):
             pass
         pythoncom.CoUninitialize()
 
-LIBRE_CONVERT_TIMEOUT = 180  # วินาที กันค้างกับไฟล์ใหญ่มาก
-
-def find_soffice():
-    """หา LibreOffice (soffice) ทั้งบน Windows และ Linux"""
-    for name in ("soffice", "libreoffice"):
-        path = shutil.which(name)
-        if path:
-            return path
-    for p in (r"C:\Program Files\LibreOffice\program\soffice.exe",
-              r"C:\Program Files (x86)\LibreOffice\program\soffice.exe"):
-        if os.path.exists(p):
-            return p
-    return None
-
-def convert_excel_with_libreoffice(data, suffix):
-    """แปลงทั้งสมุดงานเป็น PDF ไฟล์เดียวด้วย LibreOffice (ชีตที่ซ่อนจะไม่ถูกรวม) คืน bytes ของ PDF"""
-    soffice = find_soffice()
-    if not soffice:
-        raise RuntimeError("ไม่พบ LibreOffice บนเครื่องนี้")
-    tmp = tempfile.mkdtemp(prefix="xl2pdf_lo_")
-    try:
-        src = os.path.join(tmp, f"input{suffix}")  # ใช้ชื่อ ASCII กันปัญหาชื่อไฟล์ภาษาไทยกับ LibreOffice
-        with open(src, "wb") as fh:
-            fh.write(data)
-        outdir = os.path.join(tmp, "out")
-        os.makedirs(outdir)
-        profile = os.path.join(tmp, "lo_profile")  # โปรไฟล์แยก ไม่ชนกันเมื่อหลายคนใช้พร้อมกัน
-        cmd = [soffice, f"-env:UserInstallation={Path(profile).as_uri()}", "--headless", "--norestore",
-               "--nolockcheck", "--convert-to", "pdf:calc_pdf_Export", "--outdir", outdir, src]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=LIBRE_CONVERT_TIMEOUT)
-        pdf = os.path.join(outdir, "input.pdf")
-        if not os.path.exists(pdf):
-            raise RuntimeError((result.stderr or result.stdout or "LibreOffice แปลงไม่สำเร็จ").strip())
-        with open(pdf, "rb") as fh:
-            return fh.read()
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-
 def convert_excel_with_excel(data, suffix, quality):
     """แปลงด้วย Microsoft Excel (ผลตรงกับ Export PDF ของ Excel ที่สุด) คืน bytes ของ PDF"""
     tmp = tempfile.mkdtemp(prefix="xl2pdf_xl_")
@@ -3102,39 +3062,26 @@ def convert_excel_with_excel(data, suffix, quality):
 
 def render_excel_pdf_tool(key_prefix):
     excel_ok, excel_why = excel_pdf_available()
-    soffice = find_soffice()
-    if excel_ok:
-        engine_label = "Microsoft Excel (ตรงกับ Export PDF ของ Excel)"
-    elif soffice:
-        engine_label = "LibreOffice (ไม่ต้องติดตั้ง Excel)"
-    else:
-        st.warning("ยังไม่พบตัวแปลงในเครื่องนี้\n\n"
-                   f"- Microsoft Excel: {excel_why}\n"
-                   "- LibreOffice: ยังไม่ได้ติดตั้ง (ดาวน์โหลดจาก libreoffice.org แล้วติดตั้งตามปกติ)\n\n"
-                   f"Python ที่กำลังรันแอปนี้: `{sys.executable}`\n\n"
-                   "ถ้าโปรแกรม xlsm2pdf รันได้แต่แอปนี้ไม่ได้ แสดงว่าสองโปรแกรมใช้ Python คนละตัว "
-                   "ให้ติดตั้ง pywin32 ใน Python ตัวนี้ด้วยคำสั่ง `\"<path ด้านบน>\" -m pip install pywin32` "
-                   "แล้วรันแอปด้วย `\"<path ด้านบน>\" -m streamlit run app.py`")
+    if not excel_ok:
+        st.warning("ใช้แปลงไม่ได้บนเครื่องนี้\n\n"
+                   f"สาเหตุ: {excel_why}\n\n"
+                   "ฟีเจอร์นี้ต้องใช้ Microsoft Excel จึงต้องรันแอปบนเครื่อง Windows ที่ติดตั้ง Excel "
+                   "(เซิร์ฟเวอร์ Linux ใช้ไม่ได้)\n\n"
+                   f"Python ที่กำลังรันแอป: `{sys.executable}`")
         return
-    st.caption(f"ตัวแปลงที่ใช้: {engine_label}")
+    st.caption("ตัวแปลง: Microsoft Excel")
     files = st.file_uploader("เลือกไฟล์ Excel (ทุกชีตจะรวมเป็น PDF ไฟล์เดียวต่อหนึ่งไฟล์)", type=EXCEL_PDF_EXTS,
                              accept_multiple_files=True, key=f"{key_prefix}_files")
-    small = st.checkbox("ไฟล์เล็ก (คุณภาพลดลง, ใช้กับ Microsoft Excel เท่านั้น)", key=f"{key_prefix}_small",
-                        disabled=not excel_ok)
+    small = st.checkbox("ไฟล์เล็ก (คุณภาพลดลง)", key=f"{key_prefix}_small")
     if st.button("📄 แปลงเป็น PDF", type="primary", key=f"{key_prefix}_go", disabled=not files):
         quality = XL_QUALITY_MINIMUM if small else XL_QUALITY_STANDARD
         results = []
-        with st.spinner("กำลังแปลง... (ไฟล์ใหญ่อาจใช้เวลาหลายนาที)"):
+        with st.spinner("กำลังแปลงด้วย Microsoft Excel (ไฟล์ใหญ่อาจใช้เวลาหลายนาที)..."):
             for f in files:
                 suffix = os.path.splitext(f.name)[1].lower() or ".xlsm"
                 try:
-                    if excel_ok:
-                        pdf_bytes = convert_excel_with_excel(f.getvalue(), suffix, quality)
-                    else:
-                        pdf_bytes = convert_excel_with_libreoffice(f.getvalue(), suffix)
+                    pdf_bytes = convert_excel_with_excel(f.getvalue(), suffix, quality)
                     results.append((os.path.splitext(f.name)[0] + ".pdf", pdf_bytes))
-                except subprocess.TimeoutExpired:
-                    st.error(f"{f.name}: แปลงนานเกินกำหนด ลองลดขนาดไฟล์หรือแยกชีต")
                 except Exception as e:
                     st.error(f"{f.name}: {e}")
         st.session_state[f"{key_prefix}_results"] = results
