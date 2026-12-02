@@ -1035,11 +1035,14 @@ def get_items_df():
         df['note'] = df['note'].fillna("") if 'note' in df.columns else ""
     return df
 
+@st.cache_data(ttl=120, show_spinner=False)
+def get_display_name_map():
+    return {d["username"]: (d.get("display_name") or "") for d in db.user_profiles.find({}, {"_id": 0, "username": 1, "display_name": 1})}
+
 def get_display_name(username):
     if not username:
         return ""
-    profile = db.user_profiles.find_one({"username": username}, {"_id": 0, "display_name": 1})
-    return (profile or {}).get("display_name") or username
+    return get_display_name_map().get(username) or username
 
 @st.cache_data(ttl=60, show_spinner=False)
 def get_tech_users_df():
@@ -1060,6 +1063,23 @@ def get_inspection_count(category, today_str):
 @st.cache_data(ttl=30, show_spinner=False)
 def get_tx_history(limit=5000):
     return list(db.transactions.find({}, {"_id": 0, "borrower_image": 0, "return_image": 0}).sort("id", -1).limit(limit))
+
+@st.cache_data(ttl=30, show_spinner=False)
+def build_tx_history_df():
+    """ตารางประวัติยืม-คืนพร้อมใช้ (แคช 30 วินาที) ไม่ต้องสร้างใหม่ทุกครั้งที่หน้ารีรัน"""
+    _items = get_items_df()
+    _names = dict(zip(_items["id"], _items["name"])) if not _items.empty else {}
+    return pd.DataFrame([{
+        "รหัส": t["id"],
+        "ชื่ออุปกรณ์": _names.get(t["item_id"], "Unknown"),
+        "จำนวน": t.get("quantity", 1),
+        "ผู้ยืม": t.get("borrower_name"),
+        "ผู้ให้ยืม": get_display_name(t.get("giver_name")),
+        "ผู้รับคืน": get_display_name(t.get("receiver_name")),
+        "วันที่ยืม": t.get("borrow_date"),
+        "วันที่คืน": t.get("return_date"),
+        "สถานะ": t.get("status"),
+    } for t in get_tx_history()])
 
 @st.cache_data(ttl=600, max_entries=300, show_spinner=False)
 def get_tx_image(tx_id):
@@ -1104,6 +1124,14 @@ def get_recent_reductions(inspections, days=7):
             })
     return rows
 
+@st.cache_data(ttl=60, show_spinner=False)
+def get_recent_reductions_cached(days=7):
+    return get_recent_reductions(get_inspections_list(), days=days)
+
+def clear_inspection_cache():
+    get_inspections_list.clear()
+    get_recent_reductions_cached.clear()
+
 @st.cache_data(ttl=600, max_entries=100, show_spinner=False)
 def get_inspection_photos(insp_id):
     doc = db.inspections.find_one({"id": insp_id}, {"_id": 0, "photos": 1})
@@ -1123,6 +1151,7 @@ def get_my_reqs(username):
 def clear_tx_cache():
     get_active_borrows.clear()
     get_tx_history.clear()
+    build_tx_history_df.clear()
 
 def clear_req_cache():
     get_pending_reqs.clear()
@@ -2754,11 +2783,20 @@ overdue_reqs = [r for r in pending_reqs_all if (request_age_hours(r) or 0) >= pe
 # =====================================================================
 #  SHARED BORROW / RETURN COMPONENT
 # =====================================================================
+def lazy_tabs(labels, key):
+    """ตัวสลับแท็บที่รันเฉพาะส่วนที่เลือก เร็วกว่า st.tabs ซึ่งรันเนื้อหาทุกแท็บในทุกครั้งที่หน้ารีรัน"""
+    if hasattr(st, "segmented_control"):
+        sel = st.segmented_control("เมนู", labels, default=labels[0], key=key, label_visibility="collapsed")
+    else:
+        sel = st.radio("เมนู", labels, horizontal=True, key=key, label_visibility="collapsed")
+    return sel or labels[0]
+
 def render_borrow_return_system():
     st.subheader("🔄 ระบบยืม-คืน เครื่องมือและอุปกรณ์")
-    sub_borrow, sub_return, sub_history = st.tabs(["📝 ทำรายการยืม", "🔙 ทำรายการคืน", "📜 ประวัติยืม-คืน"])
+    _br_labels = ["📝 ทำรายการยืม", "🔙 ทำรายการคืน", "📜 ประวัติยืม-คืน"]
+    _br_sel = lazy_tabs(_br_labels, "br_sub_sel")
 
-    with sub_borrow:
+    if _br_sel == _br_labels[0]:
         available_items = items_df[items_df['quantity'] > 0] if not items_df.empty else pd.DataFrame()
         if not available_items.empty:
             if "borrow_request_id" not in st.session_state:
@@ -2814,7 +2852,7 @@ def render_borrow_return_system():
         else:
             st.info("ไม่มีอุปกรณ์ที่มีจำนวนคงเหลือให้ยืมในขณะนี้")
 
-    with sub_return:
+    elif _br_sel == _br_labels[1]:
         st.markdown("#### รายการที่กำลังถูกยืมอยู่")
         active_txs = get_active_borrows()
         if active_txs:
@@ -2871,20 +2909,9 @@ def render_borrow_return_system():
         else:
             st.info("ไม่มีรายการอุปกรณ์ที่กำลังถูกยืมในขณะนี้")
 
-    with sub_history:
+    else:
         st.markdown("#### ประวัติการยืม-คืน")
-        all_txs = get_tx_history()
-        tx_history = pd.DataFrame([{
-            "รหัส": t["id"],
-            "ชื่ออุปกรณ์": item_name_map.get(t["item_id"], "Unknown"),
-            "จำนวน": t.get("quantity", 1),
-            "ผู้ยืม": t.get("borrower_name"),
-            "ผู้ให้ยืม": get_display_name(t.get("giver_name")),
-            "ผู้รับคืน": get_display_name(t.get("receiver_name")),
-            "วันที่ยืม": t.get("borrow_date"),
-            "วันที่คืน": t.get("return_date"),
-            "สถานะ": t.get("status"),
-        } for t in all_txs])
+        tx_history = build_tx_history_df()
         if not tx_history.empty:
             tx_col1, tx_col2, tx_col3 = st.columns([2, 2, 1])
             tx_search = tx_col1.text_input("ค้นหาชื่อผู้ยืม/อุปกรณ์/ผู้บันทึก", key="borrow_history_search")
@@ -3224,7 +3251,7 @@ def _render_tech_inspection_tab(tech_category_choice):
 
                         refresh_items()
                         get_inspection_count.clear()
-                        get_inspections_list.clear()
+                        clear_inspection_cache()
                         clear_inspection_widget_state()
                         st.session_state.uploader_version += 1
                         done("บันทึกผลการตรวจสอบเรียบร้อยแล้ว!")
@@ -3292,7 +3319,7 @@ def _render_tech_inspection_tab(tech_category_choice):
 
                     refresh_items()
                     get_inspection_count.clear()
-                    get_inspections_list.clear()
+                    clear_inspection_cache()
                     clear_inspection_widget_state()
                     st.session_state.uploader_version += 1
                     done(
@@ -3564,7 +3591,7 @@ if st.session_state.role == ROLE_ADMIN:
                 st.success("✅ อุปกรณ์ทั่วไปมีจำนวนเพียงพอทุกรายการ")
 
             # แจ้งเตือนรายการที่ถูกปรับลดจำนวนใน 7 วันล่าสุด (ไม่มีการปรับลดเลย = ไม่แสดง)
-            admin_reduced_rows = get_recent_reductions(get_inspections_list(), days=7)
+            admin_reduced_rows = get_recent_reductions_cached(7)
             if admin_reduced_rows:
                 with st.expander(f"📉 มีการปรับลดจำนวนอุปกรณ์ใน 7 วันล่าสุด ({len(admin_reduced_rows)} รายการ)", expanded=False):
                     st.dataframe(pd.DataFrame(admin_reduced_rows), hide_index=True, use_container_width=True)
@@ -3856,7 +3883,7 @@ if st.session_state.role == ROLE_ADMIN:
                             "photos": ""
                         })
                         refresh_items()
-                        get_inspections_list.clear()
+                        clear_inspection_cache()
                         clear_inspection_widget_state()
                         done("บันทึกการปรับแก้สถานะและจำนวนอุปกรณ์ช่างเรียบร้อยแล้ว!")
             else:
@@ -3888,7 +3915,7 @@ if st.session_state.role == ROLE_ADMIN:
                             "photos": ""
                         })
                         refresh_items()
-                        get_inspections_list.clear()
+                        clear_inspection_cache()
                         clear_inspection_widget_state()
                         done("อัปเดตจำนวนอุปกรณ์สระว่ายน้ำเรียบร้อยแล้ว!")
 
@@ -4509,6 +4536,7 @@ if st.session_state.role == ROLE_ADMIN:
                         db.user_profiles.update_one({"username": username_value}, {"$set": {"display_name": display_value}}, upsert=True)
                     else:
                         db.user_profiles.delete_one({"username": username_value})
+                get_display_name_map.clear()
                 st.session_state.profile_editor_ver = st.session_state.get("profile_editor_ver", 0) + 1
                 done("บันทึกชื่อแสดงผลทั้งหมดแล้ว")
             st.markdown("---")
@@ -4755,7 +4783,7 @@ if st.session_state.role == ROLE_ADMIN:
                                 refresh_items(images=True)
                                 clear_tx_cache()
                                 clear_req_cache()
-                                get_inspections_list.clear()
+                                clear_inspection_cache()
                                 get_tech_users_df.clear()
                                 get_settings_val.clear()
                                 log_audit("DATABASE_RESTORE", "backup", detail=f"Restored backup created at {uploaded_backup.name}")
@@ -4784,6 +4812,18 @@ elif st.session_state.role in TECH_ROLES:
       </div>
     </div>
     """, unsafe_allow_html=True)
+
+    _lite = st.toggle("⚡ โหมดเบา (แนะนำสำหรับมือถือ/เครื่องไม่แรง)", value=True, key="tech_lite_mode",
+                      help="ปิดเอฟเฟกต์กระจกเบลอและแอนิเมชั่นพื้นหลัง ทำให้เลื่อนและกดได้ลื่นขึ้น")
+    if _lite:
+        st.markdown("""<style>
+        .stApp::before, .stApp::after { display: none !important; animation: none !important; }
+        *, *::before, *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+        .glass-kpi, .app-hero, .iot-card, .req-banner, [data-testid="stExpander"], [data-testid="stForm"],
+        .stTabs [data-baseweb="tab-list"] { background: rgba(14, 30, 52, 0.95) !important; box-shadow: none !important; }
+        .stApp button { box-shadow: none !important; }
+        .glass-kpi:hover { transform: none !important; }
+        </style>""", unsafe_allow_html=True)
 
     if st.session_state.role == ROLE_TECH_SP:
         col_banner, col_btn_back = st.columns([3, 1])
@@ -4826,7 +4866,7 @@ elif st.session_state.role in TECH_ROLES:
             st.success("✅ อุปกรณ์ทั่วไปทุกชิ้นมีจำนวนเพียงพอ")
 
     # แจ้งเตือนรายการที่ถูกปรับลดจำนวนใน 7 วันล่าสุด (ถ้าไม่มีการปรับลดเลย จะไม่แสดงอะไร)
-    reduced_rows = get_recent_reductions(get_inspections_list(), days=7)
+    reduced_rows = get_recent_reductions_cached(7)
     if reduced_rows:
         with st.expander(f"📉 มีการปรับลดจำนวนอุปกรณ์ใน 7 วันล่าสุด ({len(reduced_rows)} รายการ)"):
             st.dataframe(pd.DataFrame(reduced_rows), hide_index=True, use_container_width=True)
@@ -4841,12 +4881,13 @@ elif st.session_state.role in TECH_ROLES:
                 "วันที่ยืม": t.get("borrow_date"),
             } for t in active_borrows]), hide_index=True, use_container_width=True)
 
-    tech_main_tab = st.tabs(["📋 ตรวจสอบอุปกรณ์", "📦 เบิกอุปกรณ์", "🔄 ระบบยืม-คืน อุปกรณ์"])
+    _tech_labels = ["📋 ตรวจสอบอุปกรณ์", "📦 เบิกอุปกรณ์", "🔄 ระบบยืม-คืน อุปกรณ์"]
+    _tech_sel = lazy_tabs(_tech_labels, "tech_main_sel")
 
-    with tech_main_tab[2]:
+    if _tech_sel == _tech_labels[2]:
         render_borrow_return_system()
 
-    with tech_main_tab[1]:
+    elif _tech_sel == _tech_labels[1]:
         st.markdown("### 📦 คำขอเพิ่มสต็อก (อุปกรณ์ช่างทั่วไป & อุปกรณ์สระว่ายน้ำ)")
         tools_requisition_df = items_df[
             ((items_df['category'] == 'อุปกรณ์ช่าง') & (items_df['subcategory'] == 'อุปกรณ์ช่างทั่วไป')) |
@@ -4894,7 +4935,7 @@ elif st.session_state.role in TECH_ROLES:
         else:
             st.info("ยังไม่มีประวัติการส่งคำขอเบิกของ")
 
-    with tech_main_tab[0]:
+    else:
         tech_category_choice = st.radio("เลือกหมวดหมู่การทำงาน", ["🔧 หมวดอุปกรณ์ช่าง", "🏊 หมวดอุปกรณ์สระว่ายน้ำ"], horizontal=True)
         st.markdown("---")
         _render_tech_inspection_tab(tech_category_choice)
