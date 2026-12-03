@@ -2783,20 +2783,31 @@ overdue_reqs = [r for r in pending_reqs_all if (request_age_hours(r) or 0) >= pe
 # =====================================================================
 #  SHARED BORROW / RETURN COMPONENT
 # =====================================================================
-def lazy_tabs(labels, key):
-    """ตัวสลับแท็บที่รันเฉพาะส่วนที่เลือก เร็วกว่า st.tabs ซึ่งรันเนื้อหาทุกแท็บในทุกครั้งที่หน้ารีรัน"""
-    if hasattr(st, "segmented_control"):
-        sel = st.segmented_control("เมนู", labels, default=labels[0], key=key, label_visibility="collapsed")
-    else:
-        sel = st.radio("เมนู", labels, horizontal=True, key=key, label_visibility="collapsed")
-    return sel or labels[0]
+def render_sections(sections, key, lite):
+    """sections = [(ชื่อเมนู, ฟังก์ชันแสดงหน้า)]
+    lite=True  : แสดงเฉพาะหน้าที่เลือก (รันเฉพาะหน้านั้น) และมีปุ่มไปหน้าอื่นเท่านั้น (ซ่อนปุ่มของหน้าที่เปิดอยู่)
+    lite=False : แท็บแบบเดิม แสดงครบทุกแท็บ"""
+    labels = [lbl for lbl, _ in sections]
+    if not lite:
+        for tab, (_, fn) in zip(st.tabs(labels), sections):
+            with tab:
+                fn()
+        return
+    cur = st.session_state.get(key, labels[0])
+    if cur not in labels:
+        cur = labels[0]
+    others = [lbl for lbl in labels if lbl != cur]
+    cols = st.columns(len(others) + 1)  # คอลัมน์ท้ายเป็นที่ว่าง ไม่ให้ปุ่มกว้างเกินไป
+    for col, lbl in zip(cols, others):
+        if col.button(lbl, key=f"{key}__go_{lbl}", use_container_width=True):
+            st.session_state[key] = lbl
+            st.rerun()
+    dict(sections)[cur]()
 
 def render_borrow_return_system():
     st.subheader("🔄 ระบบยืม-คืน เครื่องมือและอุปกรณ์")
-    _br_labels = ["📝 ทำรายการยืม", "🔙 ทำรายการคืน", "📜 ประวัติยืม-คืน"]
-    _br_sel = lazy_tabs(_br_labels, "br_sub_sel")
 
-    if _br_sel == _br_labels[0]:
+    def _br_borrow_section():
         available_items = items_df[items_df['quantity'] > 0] if not items_df.empty else pd.DataFrame()
         if not available_items.empty:
             if "borrow_request_id" not in st.session_state:
@@ -2852,7 +2863,7 @@ def render_borrow_return_system():
         else:
             st.info("ไม่มีอุปกรณ์ที่มีจำนวนคงเหลือให้ยืมในขณะนี้")
 
-    elif _br_sel == _br_labels[1]:
+    def _br_return_section():
         st.markdown("#### รายการที่กำลังถูกยืมอยู่")
         active_txs = get_active_borrows()
         if active_txs:
@@ -2909,7 +2920,7 @@ def render_borrow_return_system():
         else:
             st.info("ไม่มีรายการอุปกรณ์ที่กำลังถูกยืมในขณะนี้")
 
-    else:
+    def _br_history_section():
         st.markdown("#### ประวัติการยืม-คืน")
         tx_history = build_tx_history_df()
         if not tx_history.empty:
@@ -2949,6 +2960,9 @@ def render_borrow_return_system():
             )
         else:
             st.info("ยังไม่มีประวัติการยืม-คืน")
+
+    render_sections([("📝 ทำรายการยืม", _br_borrow_section), ("🔙 ทำรายการคืน", _br_return_section),
+                     ("📜 ประวัติยืม-คืน", _br_history_section)], "br_sub_sel", st.session_state.get("tech_lite_mode", False))
 
 # =====================================================================
 #  INSPECTION LISTS
@@ -4813,8 +4827,9 @@ elif st.session_state.role in TECH_ROLES:
     </div>
     """, unsafe_allow_html=True)
 
-    _lite = st.toggle("⚡ โหมดเบา (แนะนำสำหรับมือถือ/เครื่องไม่แรง)", value=True, key="tech_lite_mode",
-                      help="ปิดเอฟเฟกต์กระจกเบลอและแอนิเมชั่นพื้นหลัง ทำให้เลื่อนและกดได้ลื่นขึ้น")
+    _lite = st.toggle("⚡ โหมดประหยัดพลังงาน (แนะนำสำหรับมือถือ/เครื่องไม่แรง)", value=True, key="tech_lite_mode",
+                      help="เปิด: ปิดเอฟเฟกต์กระจกเบลอ/แอนิเมชั่นพื้นหลัง และแสดงเฉพาะหน้าที่เลือก (ปุ่มเมนูเหลือเฉพาะหน้าอื่น) "
+                           "ปิด: กลับเป็นหน้าตาเดิม (กระจกเต็มรูปแบบ และแท็บครบทุกหน้า)")
     if _lite:
         st.markdown("""<style>
         .stApp::before, .stApp::after { display: none !important; animation: none !important; }
@@ -4881,13 +4896,10 @@ elif st.session_state.role in TECH_ROLES:
                 "วันที่ยืม": t.get("borrow_date"),
             } for t in active_borrows]), hide_index=True, use_container_width=True)
 
-    _tech_labels = ["📋 ตรวจสอบอุปกรณ์", "📦 เบิกอุปกรณ์", "🔄 ระบบยืม-คืน อุปกรณ์"]
-    _tech_sel = lazy_tabs(_tech_labels, "tech_main_sel")
-
-    if _tech_sel == _tech_labels[2]:
+    def _tech_borrow_section():
         render_borrow_return_system()
 
-    elif _tech_sel == _tech_labels[1]:
+    def _tech_withdraw_section():
         st.markdown("### 📦 คำขอเพิ่มสต็อก (อุปกรณ์ช่างทั่วไป & อุปกรณ์สระว่ายน้ำ)")
         tools_requisition_df = items_df[
             ((items_df['category'] == 'อุปกรณ์ช่าง') & (items_df['subcategory'] == 'อุปกรณ์ช่างทั่วไป')) |
@@ -4935,7 +4947,10 @@ elif st.session_state.role in TECH_ROLES:
         else:
             st.info("ยังไม่มีประวัติการส่งคำขอเบิกของ")
 
-    else:
+    def _tech_inspect_section():
         tech_category_choice = st.radio("เลือกหมวดหมู่การทำงาน", ["🔧 หมวดอุปกรณ์ช่าง", "🏊 หมวดอุปกรณ์สระว่ายน้ำ"], horizontal=True)
         st.markdown("---")
         _render_tech_inspection_tab(tech_category_choice)
+
+    render_sections([("📋 ตรวจสอบอุปกรณ์", _tech_inspect_section), ("📦 เบิกอุปกรณ์", _tech_withdraw_section),
+                     ("🔄 ระบบยืม-คืน อุปกรณ์", _tech_borrow_section)], "tech_main_sel", _lite)
