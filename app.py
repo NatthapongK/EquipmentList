@@ -3695,7 +3695,10 @@ if st.session_state.role == ROLE_ADMIN:
             st.markdown("#### 📋 สรุปรายการอุปกรณ์ที่ต้องดูแล")
             if abn_cnt:
                 with st.expander(f"❌ {abn_title} ({abn_cnt} รายการ)", expanded=True):
-                    st.dataframe(abnormal_items[['name', 'category', 'status', 'quantity']], hide_index=True, use_container_width=True)
+                    abn_admin_display = abnormal_items[['name', 'category', 'status', 'quantity']].rename(columns={
+                        'name': 'ชื่ออุปกรณ์', 'category': 'หมวดหมู่', 'status': 'สถานะ', 'quantity': 'จำนวน'
+                    })
+                    st.dataframe(abn_admin_display, hide_index=True, use_container_width=True)
             else:
                 st.success("✅ อุปกรณ์ทุกชิ้นอยู่ในสภาพปกติ")
 
@@ -4940,7 +4943,15 @@ elif st.session_state.role in TECH_ROLES:
             if st.button("🔙 สลับกลับเป็น 'ผู้ออกแบบ/ดูแลระบบ'", type="primary", use_container_width=True, key="banner_switch_back"):
                 switch_role(ROLE_ADMIN)
 
-    # KPI เฉพาะคลังอุปกรณ์เท่านั้น
+    # KPI เฉพาะคลังอุปกรณ์เท่านั้น (ซ่อนการ์ด "กำลังถูกยืมอยู่" หากไม่มีรายการยืม)
+    borrowed_kpi_html = ""
+    if borrowed_cnt > 0:
+        borrowed_kpi_html = f"""
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">กำลังถูกยืมอยู่</span><span class="ic-badge">📤</span></div>
+        <div class="val"><span class="cnt" style="--n:{borrowed_cnt}"></span></div>
+      </div>"""
+
     st.markdown(f"""
     <div class="kpi-grid">
       <div class="glass-kpi">
@@ -4950,11 +4961,7 @@ elif st.session_state.role in TECH_ROLES:
       <div class="glass-kpi">
         <div class="top"><span class="lbl">{abn_label}</span><span class="ic-badge">⚠️</span></div>
         <div class="val" style="color:{'#F87171' if abn_cnt else '#34D399'} !important;"><span class="cnt" style="--n:{abn_cnt}"></span></div>
-      </div>
-      <div class="glass-kpi">
-        <div class="top"><span class="lbl">กำลังถูกยืมอยู่</span><span class="ic-badge">📤</span></div>
-        <div class="val"><span class="cnt" style="--n:{borrowed_cnt}"></span></div>
-      </div>
+      </div>{borrowed_kpi_html}
     </div>
     """, unsafe_allow_html=True)
 
@@ -4962,13 +4969,19 @@ elif st.session_state.role in TECH_ROLES:
     with col_a1:
         if abn_cnt:
             with st.expander(f"❌ {abn_title} ({abn_cnt} รายการ)"):
-                st.dataframe(abnormal_items[['name', 'category', 'status', 'quantity']], hide_index=True, use_container_width=True)
+                abn_tech_display = abnormal_items[['name', 'category', 'status', 'quantity']].rename(columns={
+                    'name': 'ชื่ออุปกรณ์', 'category': 'หมวดหมู่', 'status': 'สถานะ', 'quantity': 'จำนวน'
+                })
+                st.dataframe(abn_tech_display, hide_index=True, use_container_width=True)
         else:
             st.success("✅ อุปกรณ์ทุกชิ้นอยู่ในสภาพปกติ")
     with col_a2:
         if low_cnt:
             with st.expander(f"⚠️ อุปกรณ์ทั่วไปเหลือน้อย ({low_cnt} รายการ)"):
-                st.dataframe(low_stock_items[['name', 'category', 'quantity']], hide_index=True, use_container_width=True)
+                low_tech_display = low_stock_items[['name', 'category', 'quantity']].rename(columns={
+                    'name': 'ชื่ออุปกรณ์', 'category': 'หมวดหมู่', 'quantity': 'จำนวน'
+                })
+                st.dataframe(low_tech_display, hide_index=True, use_container_width=True)
         else:
             st.success("✅ อุปกรณ์ทั่วไปทุกชิ้นมีจำนวนเพียงพอ")
 
