@@ -42,7 +42,7 @@ except ImportError:
 # =====================================================================
 #  KAVE TOWN SHIFT - CENTRAL ENTERPRISE COMMAND & INVENTORY SYSTEM
 #  - Admin: ควบคุมครบทุกส่วน (Inventory, ESP8266 Drawer Servo, Water Pump,
-#           Fire Alarm + Relay Reset, Growatt Solar + Google Sheets)
+#           Fire Alarm + Relay Reset, Solar จาก Google Sheets)
 #  - Tech: เฉพาะระบบตรวจเช็คอุปกรณ์ช่าง/สระว่ายน้ำ เบิกของ และยืม-คืน (ไม่มี MQTT/Drawer/Water/Fire)
 # =====================================================================
 
@@ -73,8 +73,7 @@ DEFAULT_IOT_CONFIG = {
     "topic_water": "Water alarm", "topic_check_clients": "CheckClients",
     "topic_fire": "Firealarm", "topic_fire_relay": "nodemcu/control/relay",
     "topic_fire_status": "esp32/fire/status", "fire_client_id": "ESP32_LINE_RESET_Client",
-    "line_token": "", "line_group_id": "", "growatt_user": "",
-    "growatt_pass": "", "growatt_sn": "", "google_webapp_url": "",
+    "line_token": "", "line_group_id": "",
 }
 # รายการอุปกรณ์เริ่มต้นทั้งหมด
 DEFAULT_INITIAL_ITEMS = [
@@ -329,8 +328,6 @@ def get_iot_config():
     required = {
         "mqtt_server": "mqtt_server", "mqtt_user": "mqtt_user", "mqtt_pass": "mqtt_pass",
         "line_token": "line_token", "line_group_id": "line_group_id",
-        "growatt_user": "growatt_user", "growatt_pass": "growatt_pass",
-        "growatt_sn": "growatt_sn", "google_webapp_url": "google_webapp_url",
     }
     try:
         secret_cfg = st.secrets.get("iot", {})
@@ -652,7 +649,7 @@ class CentralIoTManager:
 SHIFT_WINDOWS = {  # กะ: (ชื่อกะ, เวลาเริ่มช่วงส่งผลตรวจ, เวลาสิ้นสุดช่วงส่งผลตรวจ)
     "1": ("กะ 1 (เช้า)", "08:00", "10:00"),
     "2": ("กะ 2 (บ่าย)", "14:00", "16:00"),
-    "3": ("กะ 3 (ดึก)", "23:00", "23:59"),
+    "3": ("กะ 3 (ดึก)", "23:00", "23:50"),
 }
 WEEKDAY_TH = ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"]
 SHIFT_ALERT_LATE_LIMIT_SEC = 3 * 3600  # ถ้าแอปเพิ่งเปิดหลังเลยช่วงไปนานกว่านี้ จะไม่ย้อนส่งแจ้งเตือนเก่า
@@ -759,216 +756,6 @@ def get_iot_manager(schema_version=""):
 
 iot_mgr = get_iot_manager("fire-device-status-v2")
 
-# =====================================================================
-#  GROWATT SPF5000ES CLOUD FETCHER & GOOGLE SHEETS SYNC (ADMIN ONLY)
-# =====================================================================
-def growatt_md5(password_str):
-    m = hashlib.md5(password_str.encode("utf-8")).hexdigest()
-    chars = list(m)
-    for i in range(0, len(chars), 2):
-        if chars[i] == '0':
-            chars[i] = 'c'
-    return "".join(chars)
-
-def _find_key_ci(node, target_key):
-    t_low = target_key.lower()
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if k.lower() == t_low and v is not None and not isinstance(v, (dict, list)):
-                return v
-        for v in node.values():
-            res = _find_key_ci(v, target_key)
-            if res is not None:
-                return res
-    elif isinstance(node, list):
-        for item in node:
-            res = _find_key_ci(item, target_key)
-            if res is not None:
-                return res
-    return None
-
-def _find_obj_by_sn(node, sn):
-    """หา object ที่มี sn/deviceSn/storageSn/serialNum ตรงกับอินเวอร์เตอร์ของเรา (เหมือน findObjBySn ในโค้ด CYD)"""
-    sn_low = str(sn).strip().lower()
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if k.lower() in ("sn", "devicesn", "storagesn", "serialnum") and isinstance(v, str) and v.strip().lower() == sn_low:
-                return node
-        for v in node.values():
-            res = _find_obj_by_sn(v, sn)
-            if res is not None:
-                return res
-    elif isinstance(node, list):
-        for item in node:
-            res = _find_obj_by_sn(item, sn)
-            if res is not None:
-                return res
-    return None
-
-def _spf_scope(j, sn):
-    """เลือกขอบเขต JSON ที่จะอ่านค่า: object ของอินเวอร์เตอร์ตาม SN (ถ้ามีข้อมูลแบตเตอรี่) ไม่เช่นนั้นใช้ทั้งก้อน
-    ป้องกันการหยิบค่า Load/Grid จากอุปกรณ์หรือ node อื่นที่อยู่ในคำตอบเดียวกัน"""
-    dev = _find_obj_by_sn(j, sn)
-    if dev is not None and (_get_f(dev, ["vBat", "vBattery", "vbatSys", "vAkku"]) is not None
-                            or _get_f(dev, ["capacity", "soc", "batterySoc"]) is not None):
-        return dev
-    return j
-
-def _get_f(node, keys):
-    for k in keys:
-        v = _find_key_ci(node, k)
-        if v is not None:
-            try:
-                return float(str(v).strip())
-            except Exception:
-                pass
-    return None
-
-def fetch_growatt_realtime(sync_sheets=False):
-    if requests is None:
-        return {"ok": False, "error": "requests library not installed"}
-    cfg = get_iot_config()
-    hosts = ["server.growatt.com", "server-api.growatt.com", "openapi.growatt.com"]
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
-    pwd_md5 = growatt_md5(cfg["growatt_pass"])
-    sn = cfg["growatt_sn"]
-
-    sess = requests.Session()
-    sess.headers.update({"User-Agent": ua, "X-Requested-With": "XMLHttpRequest"})
-
-    logged_in_host = None
-    plant_id = ""
-    last_err = ""
-
-    for h in hosts:
-        try:
-            url = f"https://{h}/newTwoLoginAPI.do"
-            resp = sess.post(
-                url,
-                data={"userName": cfg["growatt_user"], "password": pwd_md5},
-                headers={"Origin": f"https://{h}", "Referer": f"https://{h}/login"},
-                timeout=12
-            )
-            if resp.status_code == 200:
-                j = resp.json()
-                if j.get("back", {}).get("success"):
-                    logged_in_host = h
-                    data_arr = j.get("back", {}).get("data", [])
-                    if data_arr and isinstance(data_arr, list):
-                        plant_id = str(data_arr[0].get("plantId", ""))
-                    break
-                else:
-                    last_err = f"Login failed on {h}: {j.get('back', {}).get('msg', 'Unknown')}"
-            else:
-                last_err = f"HTTP {resp.status_code} on {h}"
-        except Exception as e:
-            last_err = str(e)
-
-    if not logged_in_host:
-        return {"ok": False, "error": last_err or "Cannot login to Growatt servers"}
-
-    endpoints = [
-        ("GET", f"https://{logged_in_host}/newStorageAPI.do?op=getStorageParams_sacolar&storageId={sn}", None),
-        ("GET", f"https://{logged_in_host}/newStorageAPI.do?op=getStorageInfo_sacolar&storageId={sn}", None),
-        ("POST", f"https://{logged_in_host}/newStorageAPI.do?op=getStorageParams_sacolar", {"storageId": sn}),
-        ("POST", f"https://{logged_in_host}/newStorageAPI.do?op=getStorageInfo_sacolar", {"storageId": sn}),
-        ("GET", f"https://{logged_in_host}/newTwoPlantAPI.do?op=getAllDeviceList&plantId={plant_id}&language=1&currPage=1", None),
-    ]
-
-    for method, ep_url, body in endpoints:
-        try:
-            r = sess.post(ep_url, data=body, timeout=12) if method == "POST" else sess.get(ep_url, timeout=12)
-            if r.status_code != 200:
-                continue
-            j = _spf_scope(r.json(), sn)
-            vBat = _get_f(j, ["vBat", "vBattery", "vbatSys", "vAkku"])
-            soc = _get_f(j, ["capacity", "soc", "batterySoc"])
-            if soc is not None and not (0 <= soc <= 100):
-                soc = None  # SOC นอกช่วง 0-100 ไม่ใช่ค่าที่ถูกต้อง (เหมือนโค้ด CYD)
-            if vBat is None and soc is None:
-                continue
-
-            pvV = _get_f(j, ["vPv1", "vPv", "pvVoltage"]) or 0.0
-            pvP = _get_f(j, ["ppv1", "pPv1", "ppv", "pvPower", "pCharge1"]) or 0.0
-            load = _get_f(j, ["outPutPower", "pLoad", "pLocalLoad", "loadPower", "activePower"]) or 0.0
-            loadPct = _get_f(j, ["loadPercent"]) or 0.0
-            gridP = _get_f(j, ["pAcInPut"]) or 0.0
-            gridV = _get_f(j, ["vGrid"]) or 0.0
-            invTemp = _get_f(j, ["invTemperature"]) or 0.0
-            pch = _get_f(j, ["pCharge"]) or 0.0
-            pdis = _get_f(j, ["pDischarge"]) or 0.0
-            iChg = _get_f(j, ["iChargePV1", "iCharge1", "icharge1"])
-
-            vBat = vBat or 0.0
-            soc = soc or 0.0
-            if iChg and iChg > 0:
-                pvI = iChg
-            elif pvP > 0 and vBat > 10:
-                pvI = pvP / vBat
-            elif pvP > 0 and pvV > 1:
-                pvI = pvP / pvV
-            else:
-                pvI = 0.0
-
-            if pdis > 0.5:
-                batMode, batP = "DISCHARGING", pdis
-            elif pch > 0.5:
-                batMode, batP = "CHARGING", pch
-            else:
-                batMode, batP = "IDLE", 0.0
-
-            result = {
-                "ok": True,
-                "host": logged_in_host,
-                "updated": get_now_str("%Y-%m-%d %H:%M:%S"),
-                "vBat": round(vBat, 1),
-                "soc": round(soc, 0),
-                "pvV": round(pvV, 1),
-                "pvI": round(pvI, 1),
-                "pvP": round(pvP, 0),
-                "load": round(load, 0),
-                "loadPct": round(loadPct, 1),
-                "gridP": round(gridP, 0),
-                "gridV": round(gridV, 0),
-                "invTemp": round(invTemp, 1),
-                "batMode": batMode,
-                "batP": round(batP, 0),
-            }
-
-            db.iot_logs.insert_one({
-                "datetime": result["updated"],
-                "system": "SOLAR",
-                "location": sn,
-                "status": batMode,
-                "data": result
-            })
-
-            if sync_sheets and cfg.get("google_webapp_url"):
-                try:
-                    requests.post(
-                        cfg["google_webapp_url"],
-                        json={
-                            "vBat": result["vBat"],
-                            "soc": result["soc"],
-                            "pvP": result["pvP"],
-                            "pvI": result["pvI"],
-                            "load": result["load"]
-                        },
-                        timeout=10
-                    )
-                    result["sheets_synced"] = True
-                except Exception as ex:
-                    result["sheets_synced"] = False
-                    result["sheets_err"] = str(ex)
-
-            return result
-        except Exception as e:
-            last_err = str(e)
-
-    return {"ok": False, "error": last_err or "No SPF5000ES data found"}
-
-# =====================================================================
-#  IMAGE & DATABASE HELPER FUNCTIONS
 # =====================================================================
 def compress_image_to_base64(uploaded_file, max_size=(800, 800), quality=80):
     if uploaded_file is None:
@@ -1252,7 +1039,7 @@ def load_solar_sheet(sheet_id, gid):
         return None, "ยังไม่ได้ติดตั้งไลบรารี requests"
     url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
     try:
-        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
         if r.status_code != 200:
             return None, f"Google ตอบกลับ HTTP {r.status_code} (ตรวจสอบว่าแชร์ชีตเป็น Anyone with the link)"
         if "text/html" in r.headers.get("Content-Type", ""):
@@ -2577,7 +2364,7 @@ section[data-testid="stSidebar"] {
 #  LOGIN STATE & SESSION RESTORATION
 # =====================================================================
 # --- Password hashing for technician accounts (stdlib PBKDF2-HMAC-SHA256) ---
-PASSWORD_HASH_ROUNDS = 310000
+PASSWORD_HASH_ROUNDS = 600000
 
 def hash_user_password(password):
     salt = secrets.token_hex(16)
@@ -2585,16 +2372,44 @@ def hash_user_password(password):
     return f"pbkdf2${PASSWORD_HASH_ROUNDS}${salt}${digest}"
 
 def verify_user_password(password, stored):
-    """Return (valid, is_legacy_plaintext). Upgrade legacy credentials after successful login."""
+    """คืน (ถูกต้องไหม, ควรอัปเกรดแฮชไหม)
+    - ค่าแฮชเก็บจำนวนรอบไว้ในตัวเอง (pbkdf2$รอบ$salt$digest) รหัสเก่าที่รอบน้อยกว่าปัจจุบันจึงยังตรวจผ่าน
+      และจะถูกอัปเกรดเป็น 600,000 รอบอัตโนมัติหลังล็อกอินสำเร็จ
+    - ไม่รับรหัสแบบ plaintext อีกต่อไป (ถูกแปลงเป็นแฮชทั้งหมดโดย migrate_plaintext_tech_passwords)"""
     stored = str(stored or "")
-    if stored.startswith("pbkdf2$"):
-        try:
-            _, rounds, salt, expected = stored.split("$", 3)
-            actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), int(rounds)).hex()
-            return secrets.compare_digest(actual, expected), False
-        except (ValueError, TypeError):
-            return False, False
-    return secrets.compare_digest(password, stored), True
+    if not stored.startswith("pbkdf2$"):
+        return False, False
+    try:
+        _, rounds, salt, expected = stored.split("$", 3)
+        rounds_i = int(rounds)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), rounds_i).hex()
+        return secrets.compare_digest(actual, expected), rounds_i < PASSWORD_HASH_ROUNDS
+    except (ValueError, TypeError):
+        return False, False
+
+def safe_equals(a, b):
+    """เทียบข้อความแบบเวลาคงที่ (รองรับอักษรไทย/ไม่ใช่ ASCII)"""
+    return secrets.compare_digest(str(a or "").encode("utf-8"), str(b or "").encode("utf-8"))
+
+@st.cache_resource(show_spinner=False)
+def migrate_plaintext_tech_passwords():
+    """แปลงรหัสผ่านช่างที่ยังเป็น plaintext ทั้งหมดเป็น PBKDF2 ครั้งเดียวตอนแอปเริ่มทำงาน (รันซ้ำได้ปลอดภัย)"""
+    converted = 0
+    try:
+        for doc in db.tech_users.find({"password": {"$not": re.compile(r"^pbkdf2\$")}}, {"_id": 1, "username": 1, "password": 1}):
+            pw = doc.get("password")
+            if not isinstance(pw, str) or pw == "":
+                continue  # ไม่มีรหัสผ่านให้แปลง
+            res = db.tech_users.update_one({"_id": doc["_id"], "password": pw}, {"$set": {"password": hash_user_password(pw)}})
+            converted += res.modified_count
+        if converted:
+            log_audit("TECH_PASSWORD_MIGRATION", "tech_users", detail=f"hashed {converted} plaintext passwords")
+            get_tech_users_df.clear()
+    except Exception:
+        pass  # ถ้าฐานข้อมูลยังไม่พร้อม จะลองใหม่ตอนเริ่มแอปรอบหน้า (cache ไม่ถูกบันทึกเมื่อเกิดข้อผิดพลาดก่อน return)
+    return converted
+
+migrate_plaintext_tech_passwords()
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.role = None
@@ -2671,6 +2486,12 @@ if not st.session_state.logged_in or not st.session_state.role or st.session_sta
           </div>
         </div>
         """, unsafe_allow_html=True)
+        try:
+            _admin_cfg_ok = bool(st.secrets["admin"]["username"] and st.secrets["admin"]["password"])
+        except Exception:
+            _admin_cfg_ok = False
+        if not _admin_cfg_ok:
+            st.warning("ยังไม่ได้ตั้งค่า [admin] username/password ใน Secrets ล็อกอินแอดมินจึงใช้งานไม่ได้ (ช่างล็อกอินได้ตามปกติ)")
         with st.form("login_form"):
             username = st.text_input("ชื่อผู้ใช้งาน (Username)")
             password = st.text_input("รหัสผ่าน (Password)", type="password")
@@ -2680,12 +2501,12 @@ if not st.session_state.logged_in or not st.session_state.role or st.session_sta
         if submitted:
             role_val, user_val = "", ""
             try:
-                admin_user = st.secrets["admin"]["username"]
-                admin_pass = st.secrets["admin"]["password"]
+                admin_user = str(st.secrets["admin"]["username"])
+                admin_pass = str(st.secrets["admin"]["password"])
             except Exception:
-                admin_user, admin_pass = "admin", "admin"
+                admin_user, admin_pass = "", ""  # ไม่ได้ตั้งค่า -> ปิดการล็อกอินแอดมิน (ไม่มีรหัสเริ่มต้น)
 
-            if username == admin_user and password == admin_pass:
+            if admin_user and admin_pass and safe_equals(username, admin_user) and safe_equals(password, admin_pass):
                 role_val, user_val = ROLE_ADMIN, admin_user
             else:
                 matched_tech = tech_df[tech_df['username'] == username] if not tech_df.empty else pd.DataFrame()
@@ -3077,12 +2898,17 @@ def is_drawer_restricted(now=None):
     h = (now or get_now_th()).hour
     return h >= DRAWER_NIGHT_START_HOUR or h < DRAWER_NIGHT_END_HOUR
 
-def verify_admin_password(pw):
+def admin_password_configured():
     try:
-        real = st.secrets["admin"]["password"]
+        return bool(st.secrets["admin"]["password"])
     except Exception:
-        real = "admin"
-    return secrets.compare_digest(str(pw or ""), str(real))
+        return False
+
+def verify_admin_password(pw):
+    """ตรวจรหัสแอดมินจาก Secrets เท่านั้น ไม่มีค่าเริ่มต้น (ถ้ายังไม่ได้ตั้ง = ไม่ผ่านเสมอ)"""
+    if not admin_password_configured():
+        return False
+    return safe_equals(pw, st.secrets["admin"]["password"])
 
 def _servo_send_open(origin, verified_night=False):
     """ส่งคำสั่งเปิดลิ้นชัก + บันทึกประวัติ (ใช้ร่วมกันทุกปุ่มเปิด)"""
@@ -3101,6 +2927,8 @@ _dialog = getattr(st, "dialog", None) or (lambda *a, **k: (lambda f: f))
 @_dialog("🔐 ยืนยันรหัสผ่านแอดมิน")
 def servo_night_password_dialog():
     st.warning("🌙 ช่วง 17:00–08:00 น. ต้องใส่รหัสผ่านแอดมินก่อนเปิดลิ้นชัก")
+    if not admin_password_configured():
+        st.error("ยังไม่ได้ตั้งรหัสแอดมินใน Secrets ([admin] password) จึงเปิดลิ้นชักช่วงกลางคืนไม่ได้")
     pw = st.text_input("รหัสผ่านแอดมิน", type="password", key="servo_night_pw")
     origin = st.session_state.get("_servo_pw_origin", "drawer")
     c1, c2 = st.columns(2)
@@ -3493,9 +3321,13 @@ if st.session_state.role == ROLE_ADMIN:
     if selected_admin_module.startswith("📊 1."):
         st.subheader("📊 ภาพรวมศูนย์ควบคุม (Executive Overview)")
 
-        sol = st.session_state.get("last_solar_data", {})
-        soc_disp = f"{int(sol['soc'])}%" if sol.get("ok") else "--%"
-        pv_disp = f"{int(sol['pvP'])} W" if sol.get("ok") else "-- W"
+        _ov_df, _ov_err = get_solar_sheet_df()
+        if _ov_df is not None and not _ov_df.empty:
+            _ov_last = _ov_df.iloc[-1]
+            soc_disp = f"{int(_ov_last['soc'])}%"
+            pv_disp = f"{int(_ov_last['pv'])} W"
+        else:
+            soc_disp, pv_disp = "--%", "-- W"
 
         st.markdown(f"""
         <div class="kpi-grid">
@@ -3552,9 +3384,8 @@ if st.session_state.role == ROLE_ADMIN:
             iot_mgr.handle_message(cfg_iot["topic_fire"], "RESET CLEAR")
             st.toast("ส่งคำสั่ง reset ไปที่ nodemcu/control/relay แล้ว", icon="🚨")
             st.rerun()
-        if qa5.button("☀️ ดึงค่า Growatt Solar ล่าสุด", use_container_width=True):
-            with st.spinner("กำลังดึงข้อมูลจาก Growatt Server..."):
-                st.session_state.last_solar_data = fetch_growatt_realtime(sync_sheets=False)
+        if qa5.button("☀️ รีเฟรชข้อมูลโซลาร์ (Google Sheets)", use_container_width=True):
+            load_solar_sheet.clear()
             st.rerun()
 
         st.markdown("---")
@@ -4310,88 +4141,62 @@ if st.session_state.role == ROLE_ADMIN:
         render_alarm_dashboard("fire", f_df)
 
     # -----------------------------------------------------------------
-    # MODULE 6: GROWATT SPF5000ES SOLAR MONITOR
+    # MODULE 6: SOLAR MONITOR (Google Sheets)
     # -----------------------------------------------------------------
     elif selected_admin_module.startswith("☀️ 6."):
-        st.subheader("☀️ ระบบมอนิเตอร์โซลาร์เซลล์ (Growatt SPF5000ES & Google Sheets Sync)")
-        st.caption(f"อินเวอร์เตอร์ Serial Number: `{cfg_iot['growatt_sn']}` · บัญชี Growatt: `{cfg_iot['growatt_user']}`")
+        st.subheader("☀️ ระบบมอนิเตอร์โซลาร์เซลล์ (ข้อมูลจาก Google Sheets)")
+        solar_df, solar_err = get_solar_sheet_df()  # ข้อมูลจากชีต Solar_Data_Log (ใช้ทั้งการ์ดด้านบนและแดชบอร์ดด้านล่าง)
 
-        g_col1, g_col2, _ = st.columns([1.2, 1.4, 1.4])
-        if g_col1.button("🔄 ดึงข้อมูลเรียลไทม์จาก Growatt Cloud", type="primary", use_container_width=True):
-            with st.spinner("กำลังล็อกอินและดึงข้อมูลจากเซิร์ฟเวอร์ Growatt..."):
-                st.session_state.last_solar_data = fetch_growatt_realtime(sync_sheets=False)
-        if g_col2.button("📤 ดึงข้อมูล + บันทึกลง Google Sheets ทันที", use_container_width=True):
-            with st.spinner("กำลังดึงข้อมูลและส่งไปยัง Google Apps Script Web App..."):
-                st.session_state.last_solar_data = fetch_growatt_realtime(sync_sheets=True)
+        if st.button("🔄 โหลดข้อมูลจากชีตใหม่", type="primary", key="solar_top_reload"):
+            load_solar_sheet.clear()
+            st.rerun()
 
-        solar_df, solar_err = get_solar_sheet_df()  # ข้อมูลจาก Google Sheets (ใช้ทั้งการ์ด PV และแดชบอร์ดด้านล่าง)
+        def _fmt(v, nd=0, unit=""):
+            """จัดรูปแบบตัวเลขจากชีต: ช่องว่าง/NaN แสดงเป็น -"""
+            try:
+                if v is None or pd.isna(v):
+                    return "-"
+                return f"{float(v):.{nd}f}{unit}"
+            except (TypeError, ValueError):
+                return "-"
 
-        # ถ้ายังไม่มีค่าเรียลไทม์ หรือค่าที่มีเก่ากว่า 5 นาที -> ดึงจาก Growatt ให้เอง (จำกัดไม่เกิน 1 ครั้งต่อ 5 นาที กันยิง Growatt ถี่)
-        _s_cur = st.session_state.get("last_solar_data")
-        _s_age = solar_age_seconds(_s_cur.get("updated")) if (_s_cur and _s_cur.get("ok")) else None
-        if (_s_age is None or _s_age > 300) and (time.time() - st.session_state.get("solar_auto_ts", 0)) > 300:
-            st.session_state["solar_auto_ts"] = time.time()
-            with st.spinner("กำลังดึงค่าเรียลไทม์ล่าสุดจาก Growatt Cloud..."):
-                _auto = fetch_growatt_realtime(sync_sheets=False)
-            if _auto.get("ok"):
-                st.session_state.last_solar_data = _auto
-                st.session_state.pop("solar_auto_err", None)
+        if solar_df is not None and not solar_df.empty:
+            _sl = solar_df.iloc[-1]
+            _age = solar_age_seconds(_sl["dt"].strftime("%Y-%m-%d %H:%M:%S"))
+            if _age is not None and _age > 900:
+                st.warning(f"⏱️ ข้อมูลล่าสุดในชีตเก่า ({fmt_age_th(_age)}ที่แล้ว · บันทึกเมื่อ {_sl['dt'].strftime('%d/%m/%Y %H:%M:%S')}) ตรวจสอบว่าอุปกรณ์บันทึกข้อมูลลงชีตอยู่")
             else:
-                st.session_state["solar_auto_err"] = _auto.get("error")
-
-        sol = st.session_state.get("last_solar_data")
-        if not sol:
-            last_sol_doc = db.iot_logs.find_one({"system": "SOLAR"}, {"_id": 0}, sort=[("datetime", -1)])
-            if last_sol_doc and last_sol_doc.get("data"):
-                sol = last_sol_doc["data"]
-
-        if sol and sol.get("ok"):
-            if sol.get("sheets_synced"):
-                st.success(f"✅ อัปเดตข้อมูลล่าสุดเมื่อ {sol['updated']} (Server: {sol.get('host')}) และบันทึกลง Google Sheets เรียบร้อยแล้ว!")
-            else:
-                _age = solar_age_seconds(sol.get("updated"))
-                if _age is not None and _age > 600:
-                    st.warning(f"⏱️ ข้อมูลนี้เก่า ({fmt_age_th(_age)}ที่แล้ว · บันทึกเมื่อ {sol['updated']}) ค่าอาจไม่ตรงกับปัจจุบัน — กด 'ดึงข้อมูลเรียลไทม์จาก Growatt Cloud' เพื่อดึงค่าล่าสุด"
-                               + (f" (ดึงอัตโนมัติไม่สำเร็จ: {st.session_state.get('solar_auto_err')})" if st.session_state.get("solar_auto_err") else ""))
-                else:
-                    st.info(f"📡 ข้อมูลล่าสุดเมื่อ: **{sol['updated']}** · อุณหภูมิอินเวอร์เตอร์: **{sol['invTemp']} °C**")
-
-            # การ์ด SOLAR (PV INPUT): ใช้ค่าแถวล่าสุดจาก Google Sheets (Solar_Data_Log) ถ้ามี ไม่เช่นนั้นใช้ค่าจาก Growatt
-            if solar_df is not None and not solar_df.empty:
-                _sl = solar_df.iloc[-1]
-                pv_card_val = f"{int(_sl['pv'])} W"
-                pv_card_sub = f"กระแสชาร์จ: <b>{_sl['pvi']:.1f} A</b> · Google Sheets {_sl['dt'].strftime('%d/%m %H:%M')}"
-            else:
-                pv_card_val = f"{int(sol['pvP'])} W"
-                pv_card_sub = f"แรงดันแผง: <b>{sol['pvV']} V</b> · กระแสชาร์จ: <b>{sol['pvI']} A</b>"
+                _temp_txt = f" · อุณหภูมิอินเวอร์เตอร์: **{_fmt(_sl.get('temp'), 1)} °C**" if "temp" in solar_df.columns else ""
+                st.info(f"📡 ข้อมูลล่าสุดในชีตเมื่อ: **{_sl['dt'].strftime('%d/%m/%Y %H:%M:%S')}**{_temp_txt}")
+            _status_txt = str(_sl.get("status", "-")) if "status" in solar_df.columns else "-"
+            _load_pct = _fmt(_sl.get("load_pct"), 1, "%") if "load_pct" in solar_df.columns else "-"
+            _grid_txt = _fmt(_sl.get("grid"), 0, " W") if "grid" in solar_df.columns else "-"
             st.markdown(f"""
             <div class="kpi-grid">
               <div class="glass-kpi">
                 <div class="top"><span class="lbl">BATTERY (SOC & VOLTAGE)</span><span class="ic-badge">🔋</span></div>
-                <div class="val">{int(sol['soc'])}% <span style="font-size:1rem; color:#94A3B8;">({sol['vBat']} V)</span></div>
-                <div class="sub">กำลังไฟแบตเตอรี่: <b>{int(sol['batP'])} W</b> ({sol['batMode']})</div>
+                <div class="val">{_fmt(_sl['soc'])}% <span style="font-size:1rem; color:#94A3B8;">({_fmt(_sl['vbat'], 1)} V)</span></div>
+                <div class="sub">สถานะแบตเตอรี่: <b>{esc(_status_txt)}</b></div>
               </div>
               <div class="glass-kpi">
                 <div class="top"><span class="lbl">SOLAR (PV INPUT)</span><span class="ic-badge">☀️</span></div>
-                <div class="val">{pv_card_val}</div>
-                <div class="sub">{pv_card_sub}</div>
+                <div class="val">{_fmt(_sl['pv'])} W</div>
+                <div class="sub">กระแส PV: <b>{_fmt(_sl['pvi'], 1)} A</b></div>
               </div>
               <div class="glass-kpi">
                 <div class="top"><span class="lbl">AC LOAD (OUTPUT)</span><span class="ic-badge">🏠</span></div>
-                <div class="val">{int(sol['load'])} W</div>
-                <div class="sub">สัดส่วนโหลดใช้งาน: <b>{sol['loadPct']}%</b></div>
+                <div class="val">{_fmt(_sl['load'])} W</div>
+                <div class="sub">สัดส่วนโหลดใช้งาน: <b>{_load_pct}</b></div>
               </div>
               <div class="glass-kpi">
                 <div class="top"><span class="lbl">GRID IN (AC INPUT)</span><span class="ic-badge">⚡</span></div>
-                <div class="val">{int(sol['gridP'])} W</div>
-                <div class="sub">แรงดันไฟการไฟฟ้า: <b>{int(sol['gridV'])} V</b> · Temp: <b>{sol['invTemp']}°C</b></div>
+                <div class="val">{_grid_txt}</div>
+                <div class="sub">ข้อมูลจากแถวล่าสุดของชีต</div>
               </div>
             </div>
             """, unsafe_allow_html=True)
-        elif sol and not sol.get("ok"):
-            st.warning(f"⚠️ ไม่สามารถดึงข้อมูลจาก Growatt ได้ในขณะนี้: {sol.get('error')}")
         else:
-            st.info("💡 กดปุ่ม **'🔄 ดึงข้อมูลเรียลไทม์จาก Growatt Cloud'** ด้านบนเพื่อแสดงสถานะแบตเตอรี่ แผงโซลาร์ โหลดใช้งาน และไฟการไฟฟ้า")
+            st.info("💡 ยังไม่มีข้อมูลจากชีต ตรวจสอบการตั้งค่าแหล่งข้อมูลด้านล่าง")
 
         st.markdown("---")
         st.markdown("#### ⚡ วิเคราะห์พลังงานโซลาร์เซลล์จาก Google Sheets (Solar_Data_Log)")
@@ -4408,29 +4213,6 @@ if st.session_state.role == ROLE_ADMIN:
             st.warning(f"⚠️ ดึงข้อมูลจากชีตไม่สำเร็จ: {solar_err}")
         else:
             render_solar_dashboard(solar_df)
-
-        st.markdown("---")
-        st.markdown("#### 📈 ประวัติการบันทึกค่าพลังงานโซลาร์เซลล์ (จากการกดดึง Growatt ในฐานข้อมูล)")
-        sol_logs = list(db.iot_logs.find({"system": "SOLAR"}, {"_id": 0}).sort("datetime", -1).limit(200))
-        if sol_logs:
-            sol_rows = []
-            for s in sol_logs:
-                d = s.get("data", {})
-                sol_rows.append({
-                    "วัน-เวลา": s.get("datetime"),
-                    "SOC (%)": d.get("soc"),
-                    "แรงดันแบต (V)": d.get("vBat"),
-                    "สถานะแบต": d.get("batMode"),
-                    "กำลังแผง PV (W)": d.get("pvP"),
-                    "กระแส PV (A)": d.get("pvI"),
-                    "โหลด AC (W)": d.get("load"),
-                    "โหลด (%)": d.get("loadPct"),
-                    "ไฟ Grid (W)": d.get("gridP"),
-                    "อุณหภูมิ (°C)": d.get("invTemp")
-                })
-            st.dataframe(pd.DataFrame(sol_rows), use_container_width=True, hide_index=True)
-        else:
-            st.caption("ยังไม่มีประวัติการดึงค่าพลังงานในฐานข้อมูล")
 
     # -----------------------------------------------------------------
     # MODULE 7: SYSTEM SETTINGS, IOT CREDENTIALS & TECH ACCOUNTS
@@ -4713,14 +4495,12 @@ if st.session_state.role == ROLE_ADMIN:
                 st.caption("ยังไม่มีประวัติการแจ้งเตือน")
 
         with set_tab3:
-            st.markdown("#### 📡 ตั้งค่าการเชื่อมต่อ HiveMQ Cloud, LINE OA และ Growatt Solar")
+            st.markdown("#### 📡 ตั้งค่าการเชื่อมต่อ HiveMQ Cloud และ LINE OA")
             st.info("ข้อมูลเชื่อมต่ออ่านจาก App settings → Secrets ในส่วน [iot] เท่านั้น เพื่อไม่บันทึกข้อมูลลับลง MongoDB")
             cfg = get_iot_config()
             status_rows = [
                 {"บริการ": "MQTT", "สถานะ": "ตั้งค่าแล้ว" if cfg["mqtt_server"] and cfg["mqtt_user"] and cfg["mqtt_pass"] else "ยังตั้งค่าไม่ครบ"},
                 {"บริการ": "LINE", "สถานะ": "ตั้งค่าแล้ว" if cfg["line_token"] and cfg["line_group_id"] else "ยังตั้งค่าไม่ครบ"},
-                {"บริการ": "Growatt", "สถานะ": "ตั้งค่าแล้ว" if cfg["growatt_user"] and cfg["growatt_pass"] and cfg["growatt_sn"] else "ยังตั้งค่าไม่ครบ"},
-                {"บริการ": "Google Apps Script", "สถานะ": "ตั้งค่าแล้ว" if cfg["google_webapp_url"] else "ยังตั้งค่าไม่ครบ"},
             ]
             st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
             if st.button("🔄 เชื่อมต่อ MQTT ใหม่", type="primary"):
