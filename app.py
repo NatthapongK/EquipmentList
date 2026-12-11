@@ -1,76 +1,143 @@
 import streamlit as st
-import sqlite3
+import streamlit.components.v1 as components
+import pymongo
+import pymongo.operations
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 import base64
+import html as _html
+import re
+import io
+import os
+import ssl
+import time
 import json
-import urllib.request
+import hashlib
+import secrets
+import threading
+from PIL import Image, ImageOps
+from bson import json_util
 
-# --- CONFIGURATION ---
-st.set_page_config(page_title="ระบบจัดการอุปกรณ์ช่าง & สระว่ายน้ำ Pro", page_icon="🛠️", layout="wide")
+try:
+    import requests
+except ImportError:
+    requests = None
 
+try:
+    import paho.mqtt.client as mqtt
+except ImportError:
+    mqtt = None
+
+try:
+    from streamlit_local_storage import LocalStorage
+except ImportError:
+    LocalStorage = None
+
+
+try:
+    import extra_streamlit_components as stx
+except ImportError:
+    stx = None
+
+# =====================================================================
+#  KAVE TOWN SHIFT - CENTRAL ENTERPRISE COMMAND & INVENTORY SYSTEM
+#  - Admin: ควบคุมครบทุกส่วน (Inventory, ESP8266 Drawer Servo, Water Pump,
+#           Fire Alarm + Relay Reset, Solar จาก Google Sheets)
+#  - Tech: เฉพาะระบบตรวจเช็คอุปกรณ์ช่าง/สระว่ายน้ำ เบิกของ และยืม-คืน (ไม่มี MQTT/Drawer/Water/Fire)
+# =====================================================================
+
+TZ_TH = timezone(timedelta(hours=7))
+
+def get_now_th():
+    return datetime.now(TZ_TH)
+
+def get_now_str(fmt="%Y-%m-%d %H:%M:%S"):
+    return get_now_th().strftime(fmt)
+
+st.set_page_config(
+    page_title="ระบบจัดการอุปกรณ์-เครื่องมือช่าง & สระว่ายน้ำ",
+    page_icon="🛠️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+ROLE_ADMIN = "ผู้ออกแบบ/ดูแลระบบ"
+ROLE_TECH = "ช่างประจำอาคาร"
+ROLE_TECH_SP = "ช่างประจำอาคารพิเศษ"
+TECH_ROLES = [ROLE_TECH, ROLE_TECH_SP]
+
+# --- IoT defaults: public topics only. All connection data comes from Streamlit Secrets. ---
+DEFAULT_IOT_CONFIG = {
+    "mqtt_server": "", "mqtt_port": 8883, "mqtt_user": "", "mqtt_pass": "",
+    "topic_servo_cmd": "esp8266/servo", "topic_servo_status": "esp8266/servo/status",
+    "topic_water": "Water alarm", "topic_check_clients": "CheckClients",
+    "topic_fire": "Firealarm", "topic_fire_relay": "nodemcu/control/relay",
+    "topic_fire_status": "esp32/fire/status", "fire_client_id": "ESP32_LINE_RESET_Client",
+    "line_token": "", "line_group_id": "",
+}
 # รายการอุปกรณ์เริ่มต้นทั้งหมด
 DEFAULT_INITIAL_ITEMS = [
-    # เครื่องมือช่าง
     ("ปลั๊กโรลElecton", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
+    ("สว่านแบตMakita", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
+    ("บันได3ขั้น", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("เครื่องตรวจเช็กเต้ารับไฟฟ้า", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("โบลเวอร์เป่าลม", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("ประแจขันน๊อตใต้อ่างอเนกประสงค์ Cotora", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("ปืนทะลวงท่ออัดแรงดัน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("แคมป์มิเตอร์", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("ไขควงแฉก", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 4, "ปกติ", "-", None),
+    ("ไขควงแบน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 3, "ปกติ", "-", None),
+    ("ตลับเมตร", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 3, "ปกติ", "-", None),
+    ("ปืนยิงซิลิโคน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("ปืนยิงPU", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("แปลงทาสี", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 3, "ปกติ", "-", None),
     ("ค้อน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("เลื่อยตัดเหล็ก (Hacksaw)", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
+    ("ชุดประแจก๊อกแก๊กพร้อมลูกบล็อก 10-24", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("ประแจชุดเบอร์ 8-24", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ประแจขันน๊อตใต้อ่างอเนกประสงค์ Cotora", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ตะใบขัดเหล็ก", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 3, "ปกติ", "-", None),
     ("คีมตัด", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("คีมปากแหลม", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("คีมรวม", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("อุปกรณ์เปิดฝาท่อFCO Cotora", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("อุปกรณ์ยกฝาท่อ", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
-    ("ชุดประแจก๊อกแก๊กพร้อมลูกบล็อก 10-24", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("เกียงโป้ว", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
+    ("ตะใบขัดไม้", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 3, "ปกติ", "-", None),
     ("คีมล็อคSOLO", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("ถีมล็อคโซ่", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("คีมคอม้าเล็กขนาด30ซม.", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("คีมคอม้าใหญ่ขนาด2นิ้ว", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("ประแจเลื่อน 10นิ้ว", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("ประแจเลื่อน 12นิ้ว", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("แคมป์มิเตอร์", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ชุดประแจหกเหลี่ยมSoloนิ้ว", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ชุดประแจหกเหลี่ยมหัวบอลMasterToolมิล", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("พวงประแจหกเหลี่ยมนิ้ว", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("พวงประแจหกเหลี่ยมมิล", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ตลับเมตร", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 3, "ปกติ", "-", None),
+    ("ชุดประแจหกเหลี่ยมSolosหุน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("ชุดประแจหกเหลี่ยมหัวบอลMasterToolหุน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("พวงประแจหกเหลี่ยมมิลดำ", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("พวงประแจหกเหลี่ยมมิลเงิน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("เกจวัดลม", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+    ("เลื่อยตัดเหล็ก (Hacksaw)", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
     ("เลื่อยไม้20นิ้ว", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ปืนยิงซิลิโคน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ปืนยิงPU", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("สว่านแบตMakita", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
-    ("โบลเวอร์เป่าลม", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("เครื่องเป่าลมร้อน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 2, "ปกติ", "-", None),
     ("เครื่องเจียร4นิ้ว(ลูกหมู)", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("สว่านกระแทก", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("ชุดเครื่องมือช่างพื้นฐาน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("บันได3ขั้น", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
-    ("เครื่องตรวจเช็กเต้ารับไฟฟ้า (Socket Tester)", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    ("ไขควงแฉก", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 4, "ปกติ", "-", None),
-    ("ไขควงแบน", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 3, "ปกติ", "-", None),
-    ("ฟิตเทป", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
     ("เครื่องวัดอุณภูมิหม้อแปลง", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
-    
+    ("ฟิตเทป", "อุปกรณ์ช่าง", "เครื่องมือช่าง", 1, "ปกติ", "-", None),
+
     # อุปกรณ์ช่างทั่วไป
-    ("สเปรย์หล่อลื่นโซแน็กซ์", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
-    ("สเปรย์หล่อลื่นWD40", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
-    ("สเปย์ลู่วิ่งSilicone Oil", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 2, "ปกติ", "-", None),
     ("กาวร้อน", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
-    ("หัวคิว", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 2, "ปกติ", "-", None),
-    ("กระดาษทรายไม้เบอร์5", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 3, "ปกติ", "-", None),
-    ("กระดาษทรายไม้เบอร์1", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 3, "ปกติ", "-", None),
-    ("จารบี", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
+    ("เทปพันสายไฟ", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
     ("เทปพันเกลียว", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 6, "ปกติ", "-", None),
     ("เต๋าต่อสายไฟ", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 20, "ปกติ", "-", None),
+    ("สเปรย์หล่อลื่นโซแน็กซ์", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
+    ("หัวคิว", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 2, "ปกติ", "-", None),
+    ("สเปรย์Contact Cleaner WD40", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
+    ("กระดาษทรายไม้เบอร์5", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 3, "ปกติ", "-", None),
+    ("กระดาษทรายไม้เบอร์1", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 3, "ปกติ", "-", None),
+    ("แปรงทองเหลือง", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
+    ("สเปย์ลู่วิ่งSilicone Oil", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 2, "ปกติ", "-", None),
     ("สกรูเกลียวปล่อย6x1นิ้ว", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 100, "ปกติ", "-", None),
     ("สกรูปลายสว่านTF", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 100, "ปกติ", "-", None),
     ("สกรูเกลียวปล่อย8x1-1/4นิ้ว", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 20, "ปกติ", "-", None),
     ("สกรูเกลียวปล่อย12x1นิ้ว", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 20, "ปกติ", "-", None),
-    ("แปรงทองเหลือง", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
+    ("จารบี", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
     ("หัวสว่านแปรงทองเหลือง", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
     ("ใบตัดเหล็ก", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 7, "ปกติ", "-", None),
     ("ใบเจียรเหล็ก", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 3, "ปกติ", "-", None),
@@ -78,1077 +145,4906 @@ DEFAULT_INITIAL_ITEMS = [
     ("ใบตัดอลู", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 2, "ปกติ", "-", None),
     ("ใบตัดปูน", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
     ("ใบเจียรปูน", "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป", 1, "ปกติ", "-", None),
-    
+
     # หมวดสระว่ายน้ำ
     ("คลอรีนผง 90%", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 3, "ปกติ", "-", None),
     ("สารส้ม", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 4, "ปกติ", "-", None),
-    ("โซดาแอช", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
-    ("กรดเกลือน้ำ", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
+    ("โซดาแอช", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 1, "ปกติ", "-", None),
+    ("กรดเกลือผง", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 4, "ปกติ", "-", None),
+    ("กรดเกลือน้ำ", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 1, "ปกติ", "-", None),
     ("เกลือบริสุทธิ์", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 50, "ปกติ", "-", None),
     ("ตาข่ายตักขยะสระว่ายน้ำ", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
     ("แปรงขัดสระว่ายน้ำ", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
     ("ด้ามจับยาว", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
     ("ด้ามจับสั้น", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
-    ("ชุดทดสอบคลอรีนและ pH", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
-    ("ขวดน้ำยาคลอรีน", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 5, "ปกติ", "-", None),
-    ("ขวดน้ำยาpH", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 5, "ปกติ", "-", None)
+    ("ชุดทดสอบคลอรีนและ PH", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
+    ("ขวดน้ำยาคลอรีน", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 3, "ปกติ", "-", None),
+    ("ขวดน้ำยาpH", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 3, "ปกติ", "-", None),
+    ("สายดูดตะกอน สั้น+ยาว", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 1, "ปกติ", "-", None),
 ]
 
-# --- DATABASE SETUP ---
-def init_db():
-    conn = sqlite3.connect("inventory_pro.db", check_same_thread=False)
-    c = conn.cursor()
-    
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            category TEXT NOT NULL,
-            subcategory TEXT DEFAULT '-',
-            quantity INTEGER NOT NULL,
-            status TEXT NOT NULL,
-            note TEXT,
-            image TEXT
-        )
-    ''')
-    
-    c.execute("PRAGMA table_info(items)")
-    item_cols = [col[1] for col in c.fetchall()]
-    if 'alert_zero' not in item_cols:
-        c.execute("ALTER TABLE items ADD COLUMN alert_zero INTEGER DEFAULT 0")
-        conn.commit()
-    
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS transactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            item_id INTEGER,
-            borrower_name TEXT,
-            borrow_date TEXT,
-            return_date TEXT,
-            status TEXT,
-            borrower_image TEXT,
-            quantity INTEGER DEFAULT 1,
-            giver_name TEXT,
-            receiver_name TEXT,
-            return_image TEXT,
-            FOREIGN KEY(item_id) REFERENCES items(id)
-        )
-    ''')
-    c.execute("PRAGMA table_info(transactions)")
-    tx_cols = [col[1] for col in c.fetchall()]
-    if 'giver_name' not in tx_cols:
-        c.execute("ALTER TABLE transactions ADD COLUMN giver_name TEXT")
-        conn.commit()
-    if 'receiver_name' not in tx_cols:
-        c.execute("ALTER TABLE transactions ADD COLUMN receiver_name TEXT")
-        conn.commit()
-    if 'return_image' not in tx_cols:
-        c.execute("ALTER TABLE transactions ADD COLUMN return_image TEXT")
-        conn.commit()
+def build_default_docs():
+    docs = []
+    for idx, i in enumerate(DEFAULT_INITIAL_ITEMS, start=1):
+        docs.append({
+            "id": idx, "name": i[0], "category": i[1], "subcategory": i[2],
+            "quantity": i[3], "orig_quantity": i[3], "status": i[4], "alert_zero": 0, "note": i[5], "image": i[6]
+        })
+    return docs
 
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS requisition_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tech_name TEXT,
-            item_id INTEGER,
-            quantity INTEGER,
-            note TEXT,
-            status TEXT,
-            request_date TEXT,
-            approval_date TEXT,
-            FOREIGN KEY(item_id) REFERENCES items(id)
-        )
-    ''')
-    c.execute("PRAGMA table_info(requisition_requests)")
-    req_cols = [col[1] for col in c.fetchall()]
-    if 'approval_date' not in req_cols:
-        c.execute("ALTER TABLE requisition_requests ADD COLUMN approval_date TEXT")
-        conn.commit()
-
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS tech_users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL
-        )
-    ''')
-    
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS inspections (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tech_name TEXT,
-            category TEXT,
-            inspection_date TEXT,
-            session_num INTEGER,
-            details TEXT,
-            photos TEXT
-        )
-    ''')
-
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS damaged_items (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            item_id INTEGER,
-            item_name TEXT NOT NULL,
-            quantity INTEGER NOT NULL,
-            detail TEXT,
-            image TEXT,
-            reported_by TEXT,
-            report_date TEXT
-        )
-    ''')
-
-    c.execute('''
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    ''')
-    c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('low_stock_threshold', '1')")
-    c.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('global_daily_quota', '3')")
-    
-    c.execute("SELECT COUNT(*) FROM items")
-    if c.fetchone()[0] == 0:
-        c.executemany("INSERT INTO items (name, category, subcategory, quantity, status, alert_zero, note, image) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", 
-                      [(i[0], i[1], i[2], i[3], i[4], 0, i[5], i[6]) for i in DEFAULT_INITIAL_ITEMS])
-        
-    c.execute("SELECT COUNT(*) FROM tech_users")
-    if c.fetchone()[0] == 0:
-        c.execute("INSERT INTO tech_users (username, password) VALUES (?, ?)", ("tech", "tech123"))
-        
-    conn.commit()
-    conn.close()
-
-init_db()
-
-# --- HELPER FUNCTIONS ---
-def run_query(query, params=(), is_select=True):
-    conn = sqlite3.connect("inventory_pro.db", check_same_thread=False)
-    c = conn.cursor()
-    c.execute(query, params)
-    if is_select:
-        res = c.fetchall()
-        cols = [d[0] for d in c.description]
-        conn.close()
-        df = pd.DataFrame(res, columns=cols)
-        if 'quantity' in df.columns:
-            df['quantity'] = pd.to_numeric(df['quantity'], errors='coerce').fillna(0).astype(int)
-        if 'alert_zero' in df.columns:
-            df['alert_zero'] = pd.to_numeric(df['alert_zero'], errors='coerce').fillna(0).astype(int)
-        return df
-    conn.commit()
-    conn.close()
-
-def send_line_group_message(message):
-    token_df = run_query("SELECT value FROM settings WHERE key='line_channel_access_token'")
-    group_df = run_query("SELECT value FROM settings WHERE key='line_group_id'")
-    if token_df.empty or group_df.empty or not token_df.iloc[0]['value'] or not group_df.iloc[0]['value']:
-        return False, "ยังไม่ได้ตั้งค่า LINE Messaging API token หรือ group ID"
-    payload = json.dumps({"to": group_df.iloc[0]['value'], "messages": [{"type": "text", "text": message}]}).encode("utf-8")
-    req = urllib.request.Request("https://api.line.me/v2/bot/message/push", data=payload,
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + token_df.iloc[0]['value']}, method="POST")
+# =====================================================================
+#  MONGODB INITIALIZATION
+# =====================================================================
+@st.cache_resource
+def init_mongo():
+    uri = None
     try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            return response.status in (200, 202), "ส่งข้อความเข้า LINE แล้ว"
-    except Exception as exc:
-        return False, "ส่ง LINE ไม่สำเร็จ: " + str(exc)
+        uri = st.secrets["mongo"]["uri"]
+    except Exception:
+        uri = os.environ.get("MONGO_URI", "")
 
+    if not uri:
+        st.error("❌ ไม่พบ `st.secrets['mongo']['uri']` กรุณาตั้งค่าใน `.streamlit/secrets.toml`")
+        st.stop()
 
-def get_pil_image_from_base64(img_base64):
+    client = pymongo.MongoClient(uri, maxPoolSize=20, serverSelectionTimeoutMS=8000)
+    database = client["inventory_pro"]
+
+    database.items.create_index("id", unique=True)
+    database.transactions.create_index("id")
+    database.transactions.create_index("borrow_request_id", unique=True, sparse=True)
+    database.inspections.create_index("id")
+    database.inspections.create_index("submission_key", unique=True, sparse=True)
+    database.requisition_requests.create_index("id")
+    database.tech_users.create_index("username")
+    database.settings.create_index("key")
+    database.sessions.create_index("token", unique=True)
+    # Keep sessions until explicit logout. Remove the former 30-day TTL index if present.
+    session_indexes = database.sessions.index_information()
+    for index_name, index_info in session_indexes.items():
+        if index_info.get("expireAfterSeconds") is not None:
+            database.sessions.drop_index(index_name)
+    database.sessions.create_index("created")
+    database.user_profiles.create_index("username", unique=True)
+    database.iot_logs.create_index([("system", 1), ("datetime", -1)])
+    database.audit_logs.create_index([("datetime", -1)])
+    database.audit_logs.create_index([("actor", 1), ("datetime", -1)])
+
+    if database.items.count_documents({}, limit=1) == 0:
+        database.items.insert_many(build_default_docs())
+        database.counters.update_one({"_id": "items_id"}, {"$set": {"seq": len(DEFAULT_INITIAL_ITEMS)}}, upsert=True)
+    else:
+        database.items.update_many({"orig_quantity": {"$exists": False}}, [{"$set": {"orig_quantity": "$quantity"}}])
+
+    database.settings.update_one({"key": "low_stock_threshold"}, {"$setOnInsert": {"value": "1"}}, upsert=True)
+    database.settings.update_one({"key": "global_daily_quota"}, {"$setOnInsert": {"value": "3"}}, upsert=True)
+    return database
+
+db = init_mongo()
+def log_audit(action, target, before=None, after=None, detail=""):
+    """Record security-relevant changes without storing credentials or images."""
+    try:
+        db.audit_logs.insert_one({
+            "datetime": get_now_str(),
+            "actor": st.session_state.get("username", "system"),
+            "role": st.session_state.get("role", "-"),
+            "action": str(action),
+            "target": str(target),
+            "before": before,
+            "after": after,
+            "detail": str(detail)[:500],
+        })
+    except Exception:
+        # Audit failures should be visible in server logs without breaking the user action.
+        import logging
+        logging.exception("Unable to write audit log")
+
+def save_inspection_once(document):
+    """Insert one inspection report per user/category/round/content/minute."""
+    identity = {
+        "tech_name": document.get("tech_name"),
+        "category": document.get("category"),
+        "session_num": document.get("session_num"),
+        "inspection_minute": str(document.get("inspection_date", ""))[:16],
+        "details": document.get("details", ""),
+        "changes": document.get("changes", []),
+    }
+    canonical = json.dumps(identity, sort_keys=True, ensure_ascii=False, default=str)
+    document["submission_key"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    try:
+        db.inspections.insert_one(document)
+        return True
+    except pymongo.errors.DuplicateKeyError:
+        return False
+
+def get_next_sequence(name):
+    counter = db.counters.find_one_and_update(
+        {"_id": name}, {"$inc": {"seq": 1}}, upsert=True, return_document=pymongo.ReturnDocument.AFTER)
+    return counter["seq"]
+
+BACKUP_COLLECTIONS = [
+    "items", "transactions", "inspections", "requisition_requests",
+    "tech_users", "user_profiles", "settings", "audit_logs",
+]
+BACKUP_COUNTERS = {
+    "items": "items_id",
+    "transactions": "transactions_id",
+    "inspections": "inspections_id",
+    "requisition_requests": "requisition_requests_id",
+    "tech_users": "tech_users_id",
+}
+
+def make_database_backup():
+    return {
+        "app": "equipmentlist",
+        "format_version": 1,
+        "created_at": get_now_str(),
+        "collections": {
+            name: list(db[name].find({}))
+            for name in BACKUP_COLLECTIONS
+        },
+    }
+
+def validate_database_backup(payload):
+    if not isinstance(payload, dict) or payload.get("app") != "equipmentlist" or payload.get("format_version") != 1:
+        raise ValueError("รูปแบบไฟล์สำรองไม่ถูกต้องหรือไม่รองรับ")
+    collections = payload.get("collections")
+    if not isinstance(collections, dict) or any(name not in collections for name in BACKUP_COLLECTIONS):
+        raise ValueError("ไฟล์สำรองมีข้อมูลไม่ครบทุกหมวด")
+    for name in BACKUP_COLLECTIONS:
+        if not isinstance(collections[name], list) or any(not isinstance(doc, dict) for doc in collections[name]):
+            raise ValueError(f"ข้อมูลในหมวด {name} ไม่ถูกต้อง")
+    return collections
+
+def restore_database_backup(collections):
+    with db.client.start_session() as mongo_session:
+        with mongo_session.start_transaction():
+            for name in BACKUP_COLLECTIONS:
+                collection = db[name]
+                collection.delete_many({}, session=mongo_session)
+                docs = collections[name]
+                if docs:
+                    collection.insert_many(docs, ordered=True, session=mongo_session)
+
+            for collection_name, counter_name in BACKUP_COUNTERS.items():
+                max_id = max((int(doc.get("id", 0)) for doc in collections[collection_name]), default=0)
+                db.counters.update_one(
+                    {"_id": counter_name}, {"$max": {"seq": max_id}},
+                    upsert=True, session=mongo_session,
+                )
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_settings_val(key, default="1"):
+    res = db.settings.find_one({"key": key})
+    return res["value"] if res else default
+
+def set_settings_val(key, val):
+    db.settings.update_one({"key": key}, {"$set": {"value": str(val)}}, upsert=True)
+    get_settings_val.clear()
+
+def get_iot_config():
+    """Read sensitive IoT configuration from Streamlit Secrets only."""
+    cfg = DEFAULT_IOT_CONFIG.copy()
+    required = {
+        "mqtt_server": "mqtt_server", "mqtt_user": "mqtt_user", "mqtt_pass": "mqtt_pass",
+        "line_token": "line_token", "line_group_id": "line_group_id",
+    }
+    try:
+        secret_cfg = st.secrets.get("iot", {})
+    except Exception:
+        secret_cfg = {}
+    for key in required:
+        value = secret_cfg.get(key) if hasattr(secret_cfg, "get") else None
+        if value not in (None, ""):
+            cfg[key] = str(value)
+    port = secret_cfg.get("mqtt_port", cfg["mqtt_port"]) if hasattr(secret_cfg, "get") else cfg["mqtt_port"]
+    try:
+        cfg["mqtt_port"] = int(port)
+    except (TypeError, ValueError):
+        cfg["mqtt_port"] = 8883
+    # Public topic names may be changed in settings; never load credentials from MongoDB.
+    for key in ("topic_servo_cmd", "topic_servo_status", "topic_water", "topic_check_clients", "topic_fire", "topic_fire_relay", "topic_fire_status", "fire_client_id"):
+        saved = get_settings_val(f"iot_{key}", None)
+        if saved not in (None, "None", ""):
+            cfg[key] = saved
+    return cfg
+# =====================================================================
+#  REAL-TIME MQTT & IOT BACKGROUND ENGINE (ADMIN ONLY)
+# =====================================================================
+def send_line_push(message_text, token=None, group_id=None):
+    if requests is None:
+        return False, "requests library not installed"
+    cfg = get_iot_config()
+    tk = token or cfg["line_token"]
+    gid = group_id or cfg["line_group_id"]
+    if not tk or not gid:
+        return False, "Missing LINE Token or Group ID"
+    try:
+        headers = {
+            "Content-Type": "application/json; charset=UTF-8",
+            "Authorization": f"Bearer {tk}"
+        }
+        payload = {
+            "to": gid,
+            "messages": [{"type": "text", "text": message_text}]
+        }
+        r = requests.post("https://api.line.me/v2/bot/message/push", headers=headers, json=payload, timeout=6)
+        return (200 <= r.status_code < 300), f"HTTP {r.status_code}"
+    except Exception as e:
+        return False, str(e)
+
+SERVO_AUTO_LOCK_SECONDS = 60 * 60  # เปิดค้างครบ 1 ชั่วโมง ให้สั่งล็อกอัตโนมัติ
+
+class CentralIoTManager:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.servo_open_since = None   # เวลา (epoch) ที่ลิ้นชักเริ่มเปิด ใช้นับเวลาล็อกอัตโนมัติ
+        self.servo_cmd_topic = "esp8266/servo"
+        self.fire_status_topic = "esp32/fire/status"
+        self.fire_client_id = "ESP32_LINE_RESET_Client"
+        self.connected = False
+        self.last_connect_err = ""
+        self.client = None
+        self.servo_status = "DOWN"
+        self.servo_last_update = "--:--:--"
+        self.servo_logs = []
+        self.water_status = {
+            "A": "NORMAL", "B": "NORMAL", "C": "NORMAL", "D": "NORMAL", "UNDERGROUND": "NORMAL"
+        }
+        self.water_online = {
+            "A": True, "B": True, "C": True, "D": True, "UNDERGROUND": True
+        }
+        self.water_last_msg = "พร้อมทำงาน (Ready)"
+        self.fire_status = "CLEAR"
+        self.fire_location = "- (ระบบปกติ)"
+        self.fire_dev_state = "UNKNOWN"   # สถานะที่ ESP32 รายงาน: ONLINE / OFFLINE
+        self.fire_dev_last = 0.0          # เวลาที่ได้รับ heartbeat ล่าสุด (epoch)
+        self.fire_dev_client = ""         # client_id ที่ ESP32 แจ้งมา
+        self.fire_zones = {
+            "A": "NORMAL", "B": "NORMAL", "C": "NORMAL", "D": "NORMAL",
+            "CLUB": "NORMAL", "LIBRARY": "NORMAL", "ST": "NORMAL", "UNKNOWN": "NORMAL"
+        }
+        self.raw_mqtt_feed = []
+
+    def add_feed(self, topic, msg):
+        now_s = get_now_str("%Y-%m-%d %H:%M:%S")
+        with self.lock:
+            self.raw_mqtt_feed.insert(0, {"datetime": now_s, "topic": topic, "message": msg})
+            if len(self.raw_mqtt_feed) > 150:
+                self.raw_mqtt_feed.pop()
+
+    def handle_fire_device_status(self, msg):
+        """ESP32 ส่งสถานะ JSON เช่น {"client":"ESP32_LINE_RESET_Client","state":"ONLINE"}; รับเฉพาะ client_id ที่ตั้งไว้"""
+        try:
+            data = json.loads(msg)
+            client = str(data.get("client", ""))
+            state = str(data.get("state", "")).upper()
+        except Exception:
+            return  # ข้อความที่อ่านไม่ได้ ไม่นับ
+        if client != self.fire_client_id or state not in ("ONLINE", "OFFLINE"):
+            return
+        with self.lock:
+            prev = self.fire_dev_state
+            self.fire_dev_state = state
+            self.fire_dev_client = client
+            self.fire_dev_last = time.time()
+        if prev != state:
+            self.log_to_db("FIRE_DEVICE", client, state, msg)
+
+    def fire_device_online(self, max_age=90):
+        """ออนไลน์ = MQTT เชื่อมต่ออยู่ + ESP32 แจ้ง ONLINE + heartbeat ล่าสุดไม่เกิน max_age วินาที"""
+        with self.lock:
+            fresh = (time.time() - self.fire_dev_last) <= max_age
+            return bool(self.connected and self.fire_dev_state == "ONLINE" and fresh)
+
+    def log_to_db(self, system_name, location, status, raw_msg=""):
+        try:
+            db.iot_logs.insert_one({
+                "datetime": get_now_str("%Y-%m-%d %H:%M:%S"),
+                "system": system_name,
+                "location": location,
+                "status": status,
+                "raw": raw_msg
+            })
+        except Exception:
+            pass
+
+    def handle_message(self, topic, payload_str):
+        msg = payload_str.strip()
+        msg_up = msg.upper()
+        t_low = topic.lower()
+        self.add_feed(topic, msg)
+
+        if topic in ["esp8266/servo", "esp8266/servo/status"]:
+            if msg_up in ["UP", "DOWN"]:
+                with self.lock:
+                    if msg_up == "UP" and self.servo_status != "UP":
+                        self.servo_open_since = time.time()   # เพิ่งเปิด -> เริ่มนับ
+                    elif msg_up == "DOWN":
+                        self.servo_open_since = None          # ล็อกแล้ว -> หยุดนับ
+                    self.servo_status = msg_up
+                    self.servo_last_update = get_now_str("%H:%M:%S")
+                if topic == "esp8266/servo/status":
+                    self.log_to_db("SERVO", "Drawer Servo D4", msg_up, msg)
+            return
+
+        if t_low == "water alarm" or t_low.startswith("water alarm/status/"):
+            with self.lock:
+                self.water_last_msg = msg
+            if t_low.startswith("water alarm/status/"):
+                sub = topic.split("/")[-1].upper()
+                key = "UNDERGROUND" if "UNDERGROUND" in sub else sub.replace("TRANSFERPUMP", "").strip()
+                if key in self.water_status and msg_up in ["ALARM", "NORMAL"]:
+                    with self.lock:
+                        prev = self.water_status[key]
+                        self.water_status[key] = msg_up
+                        self.water_online[key] = True
+                    if prev != msg_up:
+                        self.log_to_db("WATER", key, msg_up, msg)
+                return
+
+            if msg_up == "CHECKCLIENTS" or "CHECK ALARM" in msg_up:
+                return
+
+            pumps_map = [
+                ("TRANSFERPUMPA", "A"), ("TRANSFERPUMPB", "B"),
+                ("TRANSFERPUMPC", "C"), ("TRANSFERPUMPD", "D"),
+                ("UNDERGROUND PUMP", "UNDERGROUND")
+            ]
+            for prefix, k in pumps_map:
+                if prefix in msg_up:
+                    with self.lock:
+                        if "OFFLINE" in msg_up:
+                            self.water_online[k] = False
+                        elif "ONLINE" in msg_up:
+                            self.water_online[k] = True
+                        else:
+                            self.water_online[k] = True
+                            new_st = "NORMAL" if "NORMAL" in msg_up else "ALARM"
+                            prev = self.water_status.get(k, "NORMAL")
+                            self.water_status[k] = new_st
+                            if prev != new_st:
+                                self.log_to_db("WATER", k, new_st, msg)
+                    break
+            return
+
+        if t_low == self.fire_status_topic.lower():
+            self.handle_fire_device_status(msg)
+            return
+
+        if t_low in ["firealarm", "fire_alarm"] or "firealarm" in t_low:
+            if any(w in msg_up for w in ["RESET", "CLEAR", "NORMAL"]) or "สถานะปกติ" in msg:
+                with self.lock:
+                    self.fire_status = "CLEAR"
+                    self.fire_location = "- (ระบบปกติ)"
+                    for zk in self.fire_zones:
+                        self.fire_zones[zk] = "NORMAL"
+                self.log_to_db("FIRE", msg, "CLEAR", msg)
+            else:
+                with self.lock:
+                    self.fire_status = "ALERT"
+                    self.fire_location = msg
+                    matched = False
+                    if any(x in msg_up for x in ["อาคาร A", "BUILDING A", "BLDGA"]):
+                        self.fire_zones["A"] = "ALERT"; matched = True
+                    if any(x in msg_up for x in ["อาคาร B", "BUILDING B", "BLDGB"]):
+                        self.fire_zones["B"] = "ALERT"; matched = True
+                    if any(x in msg_up for x in ["อาคาร C", "BUILDING C", "BLDGC"]):
+                        self.fire_zones["C"] = "ALERT"; matched = True
+                    if any(x in msg_up for x in ["อาคาร D", "BUILDING D", "BLDGD"]):
+                        self.fire_zones["D"] = "ALERT"; matched = True
+                    if "สโมสร" in msg or "CLUB" in msg_up or "PAVILION" in msg_up:
+                        self.fire_zones["CLUB"] = "ALERT"; matched = True
+                    if "ห้องสมุด" in msg or "LIBRARY" in msg_up:
+                        self.fire_zones["LIBRARY"] = "ALERT"; matched = True
+                    if "ST" in msg_up or "บันไดหนีไฟ" in msg:
+                        self.fire_zones["ST"] = "ALERT"; matched = True
+                    if not matched:
+                        self.fire_zones["UNKNOWN"] = "ALERT"
+                self.log_to_db("FIRE", msg, "ALERT", msg)
+
+    def connect(self):
+        if mqtt is None:
+            self.last_connect_err = "ยังไม่ได้ติดตั้ง paho-mqtt"
+            return False
+        cfg = get_iot_config()
+        self.servo_cmd_topic = cfg["topic_servo_cmd"]
+        self.fire_status_topic = cfg.get("topic_fire_status", "esp32/fire/status")
+        self.fire_client_id = cfg.get("fire_client_id", "ESP32_LINE_RESET_Client")
+        try:
+            if self.client:
+                try:
+                    self.client.loop_stop()
+                    self.client.disconnect()
+                except Exception:
+                    pass
+
+            cid = f"KaveAdminPortal_{secrets.token_hex(4)}"
+            try:
+                client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=cid)
+            except AttributeError:
+                client = mqtt.Client(client_id=cid)
+
+            client.username_pw_set(cfg["mqtt_user"], cfg["mqtt_pass"])
+            client.tls_set(cert_reqs=ssl.CERT_NONE)
+            client.tls_insecure_set(True)
+
+            def on_connect(c, userdata, flags, rc):
+                if rc == 0:
+                    self.connected = True
+                    self.last_connect_err = ""
+                    c.subscribe([
+                        (cfg["topic_servo_cmd"], 0),
+                        (cfg["topic_servo_status"], 0),
+                        (cfg["topic_water"], 0),
+                        ("Water alarm/status/#", 0),
+                        (cfg["topic_check_clients"], 0),
+                        (cfg["topic_fire"], 0),
+                        ("firealarm", 0),
+                        ("FireAlarm", 0),
+                        ("fire_alarm", 0),
+                        (cfg["topic_fire_relay"], 0),
+                        (cfg["topic_fire_status"], 0),
+                    ])
+                else:
+                    self.connected = False
+                    self.last_connect_err = f"MQTT rc={rc}"
+
+            def on_disconnect(c, userdata, rc):
+                self.connected = False
+
+            def on_message(c, userdata, msg):
+                try:
+                    payload = msg.payload.decode("utf-8", errors="ignore")
+                    self.handle_message(msg.topic, payload)
+                except Exception:
+                    pass
+
+            client.on_connect = on_connect
+            client.on_disconnect = on_disconnect
+            client.on_message = on_message
+
+            client.connect_async(cfg["mqtt_server"], int(cfg["mqtt_port"]), keepalive=30)
+            client.loop_start()
+            self.client = client
+            return True
+        except Exception as e:
+            self.connected = False
+            self.last_connect_err = str(e)
+            return False
+
+    def _auto_lock_loop(self):
+        """ตรวจทุก 15 วินาที: ถ้าลิ้นชักเปิดค้างครบเวลาที่กำหนดและออนไลน์อยู่ ให้ส่งคำสั่ง DOWN (ล็อก) อัตโนมัติ"""
+        while True:
+            time.sleep(15)
+            try:
+                with self.lock:
+                    due = (self.servo_status == "UP" and self.servo_open_since is not None
+                           and time.time() - self.servo_open_since >= SERVO_AUTO_LOCK_SECONDS)
+                if not due or not self.connected:
+                    continue  # ยังไม่ครบเวลา หรือออฟไลน์อยู่ (จะลองใหม่รอบถัดไป)
+                if self.publish(self.servo_cmd_topic, "DOWN"):  # publish จะอัปเดตสถานะเป็น DOWN เอง
+                    self.log_to_db("SERVO", "Auto Lock", "DOWN",
+                                   f"AUTO-LOCK: เปิดค้างเกิน {SERVO_AUTO_LOCK_SECONDS // 60} นาที ระบบสั่งล็อกอัตโนมัติ")
+            except Exception:
+                pass
+
+    def publish(self, topic, payload, retain=False):
+        if not self.client or not self.connected:
+            self.connect()
+            time.sleep(0.5)
+        if self.client:
+            try:
+                self.client.publish(topic, str(payload), retain=retain)
+                self.handle_message(topic, str(payload))
+                return True
+            except Exception as e:
+                self.last_connect_err = str(e)
+                return False
+        return False
+
+# =====================================================================
+#  ตารางกะช่าง + แจ้งเตือนการส่งผลตรวจเข้า LINE กลุ่ม (ทำงานเบื้องหลัง)
+# =====================================================================
+SHIFT_WINDOWS = {  # กะ: (ชื่อกะ, เวลาเริ่มช่วงส่งผลตรวจ, เวลาสิ้นสุดช่วงส่งผลตรวจ)
+    "1": ("กะ 1 (เช้า)", "08:00", "10:00"),
+    "2": ("กะ 2 (บ่าย)", "14:00", "16:00"),
+    "3": ("กะ 3 (ดึก)", "23:00", "23:50"),
+}
+WEEKDAY_TH = ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"]
+SHIFT_ALERT_LATE_LIMIT_SEC = 3 * 3600  # ถ้าแอปเพิ่งเปิดหลังเลยช่วงไปนานกว่านี้ จะไม่ย้อนส่งแจ้งเตือนเก่า
+
+def get_roster_on(date_str):
+    """ตารางกะที่ใช้ได้ ณ วันที่กำหนด: {username: {"shift": "1"|"2"|"3"|"", "off": 0-6|None}} ใช้รายการล่าสุดที่ effective_from <= วันนั้น"""
+    roster = {}
+    for d in db.tech_roster.find({"effective_from": {"$lte": date_str}}, {"_id": 0}).sort([("effective_from", -1), ("set_at", -1)]):
+        u = d.get("username")
+        if u and u not in roster:
+            roster[u] = {"shift": d.get("shift", ""), "off": d.get("off_weekday")}
+    return roster
+
+def notify_shift_alert(label, s_hm, e_hm, today, techs, token, group_id, title="⚠️ แจ้งเตือนการส่งผลตรวจ"):
+    """ส่งแจ้งเตือน 2 ทาง: (1) ข้อความเข้ากลุ่มระบุชื่อช่างกะนั้น (2) ข้อความส่วนตัวถึงช่างแต่ละคนที่มี userId
+    techs = [(ชื่อแสดง, userId หรือ '')] คืน (สถานะ, สรุปผล)"""
+    head = f"{label} ช่วง {s_hm}-{e_hm} น. ยังไม่มีการส่งผลตรวจ (วันที่ {today})"
+    names = ", ".join(n for n, _ in techs)
+    ok_g, info_g = send_line_message_obj({"type": "text", "text": f"{title}\n{head}\nผู้รับผิดชอบกะนี้: {names}"}, token, group_id)
+    private_text = f"{title}\n{head}\nกรุณาตรวจสอบและส่งผลตรวจในระบบ"
+    sent, problems = 0, []
+    for name, uid in techs:
+        if not uid:
+            problems.append(f"{name} (ยังไม่มี userId)")
+            continue
+        ok_p, info_p = send_line_message_obj({"type": "text", "text": private_text}, token, uid)
+        if ok_p:
+            sent += 1
+        else:
+            problems.append(f"{name} (ส่งไม่สำเร็จ {info_p})")
+    summary = f"กลุ่ม: {info_g} · ส่งส่วนตัว {sent}/{len(techs)} คน"
+    if problems:
+        summary += " · ไม่ได้ส่ง: " + "; ".join(problems)
+    return ("alerted" if ok_g else "send_failed"), summary
+
+def send_line_message_obj(msg_obj, token, group_id):
+    if requests is None or not token or not group_id:
+        return False, "Missing LINE Token or Group ID"
+    try:
+        r = requests.post("https://api.line.me/v2/bot/message/push",
+                          headers={"Content-Type": "application/json; charset=UTF-8", "Authorization": f"Bearer {token}"},
+                          json={"to": group_id, "messages": [msg_obj]}, timeout=8)
+        return (200 <= r.status_code < 300), f"HTTP {r.status_code}"
+    except Exception as e:
+        return False, str(e)
+
+def on_duty_techs(shift_key, date_str, weekday):
+    """ช่างที่อยู่กะนี้ในวันนั้น (ไม่รวมคนที่หยุดประจำสัปดาห์วันนั้น) พร้อมข้อมูลไลน์"""
+    roster = get_roster_on(date_str)
+    info = {d["username"]: d for d in db.tech_users.find({}, {"_id": 0, "username": 1, "line_name": 1, "line_user_id": 1})}
+    out = []
+    for u in sorted(roster):
+        r = roster[u]
+        if r["shift"] == shift_key and r["off"] != weekday and u in info:
+            out.append((info[u].get("line_name") or u, info[u].get("line_user_id") or ""))
+    return out
+
+def run_shift_checks(now, token, group_id):
+    """ตรวจทุกช่วงส่งผลตรวจของวันนี้: ถึงเวลาสิ้นสุดแล้วยังไม่มีผลตรวจ -> แท็กช่างกะนั้นเข้ากลุ่มไลน์ (ทำครั้งเดียวต่อช่วง)"""
+    today = now.strftime("%Y-%m-%d")
+    weekday = now.weekday()
+    done_now = []
+    for key, (label, s_hm, e_hm) in SHIFT_WINDOWS.items():
+        end_dt = datetime.strptime(f"{today} {e_hm}:59", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_TH)
+        if now < end_dt + timedelta(seconds=30):
+            continue  # ยังไม่ถึงเวลาตรวจ
+        log_key = f"{today}|{key}"
+        if db.shift_alert_log.find_one({"key": log_key}, {"_id": 1}):
+            continue  # ตรวจช่วงนี้ไปแล้ว
+        if (now - end_dt).total_seconds() > SHIFT_ALERT_LATE_LIMIT_SEC:
+            status, detail = "skipped_late", "แอปเพิ่งเริ่มทำงานหลังช่วงนี้เกินกำหนด จึงไม่ย้อนส่ง"
+        elif db.inspections.count_documents({"inspection_date": {"$gte": f"{today} {s_hm}:00", "$lte": f"{today} {e_hm}:59"}}):
+            status, detail = "ok", "มีการส่งผลตรวจในช่วงเวลาแล้ว"
+        else:
+            tagged = on_duty_techs(key, today, weekday)
+            if not tagged:
+                status, detail = "no_duty", "ไม่มีช่างประจำกะนี้ในวันนี้ (หรือหยุดประจำสัปดาห์)"
+            else:
+                status, detail = notify_shift_alert(label, s_hm, e_hm, today, tagged, token, group_id)
+        db.shift_alert_log.insert_one({"key": log_key, "date": today, "shift": key, "status": status,
+                                       "detail": detail, "at": now.strftime("%Y-%m-%d %H:%M:%S")})
+        done_now.append((key, status))
+    return done_now
+
+def shift_alert_loop(token, group_id):
+    while True:
+        time.sleep(30)
+        try:
+            run_shift_checks(get_now_th(), token, group_id)
+        except Exception:
+            pass
+
+@st.cache_resource
+def get_iot_manager(schema_version=""):
+    # schema_version เปลี่ยนเมื่อโครงสร้างคลาสเปลี่ยน -> Streamlit สร้าง instance ใหม่ ไม่ใช้ของเก่าที่ค้างใน memory
+
+    mgr = CentralIoTManager()
+    mgr.connect()
+    threading.Thread(target=mgr._auto_lock_loop, name="servo-auto-lock", daemon=True).start()
+    _shift_cfg = get_iot_config()
+    threading.Thread(target=shift_alert_loop, args=(_shift_cfg["line_token"], _shift_cfg["line_group_id"]),
+                     name="shift-alert", daemon=True).start()
+    return mgr
+
+iot_mgr = get_iot_manager("fire-device-status-v2")
+
+# =====================================================================
+def compress_image_to_base64(uploaded_file, max_size=(800, 800), quality=80):
+    if uploaded_file is None:
+        return None
+    try:
+        uploaded_file.seek(0)
+        img = Image.open(uploaded_file)
+        img.draft("RGB", (max_size[0] * 2, max_size[1] * 2))
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        img.thumbnail(max_size, Image.Resampling.BILINEAR)
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=quality)
+        return base64.b64encode(buffer.getvalue()).decode("utf-8")
+    except Exception:
+        uploaded_file.seek(0)
+        return base64.b64encode(uploaded_file.read()).decode("utf-8")
+
+def b64_to_bytes(img_base64):
     if not img_base64:
         return None
     try:
-        import io
-        from PIL import Image
-        img_bytes = base64.b64decode(img_base64)
-        return Image.open(io.BytesIO(img_bytes))
-    except:
+        return base64.b64decode(img_base64)
+    except Exception:
         return None
 
-# --- SESSION STATE & LOGIN PERSISTENCE ---
+@st.cache_resource(ttl=600, show_spinner=False)
+def get_image_store():
+    store = {}
+    for d in db.items.find({"image": {"$nin": [None, ""]}}, {"_id": 0, "id": 1, "image": 1}):
+        b = b64_to_bytes(d.get("image"))
+        if b:
+            store[int(d["id"])] = b
+    return store
+
+def get_item_image(item_id):
+    return get_image_store().get(int(item_id))
+
+@st.cache_data(ttl=600, max_entries=400, show_spinner=False)
+def get_item_thumb(item_id):
+    """รูปย่อ ~480px สำหรับหน้าตรวจของช่าง (รูปต้นฉบับใหญ่ทำให้ทุกรายการหน่วงเมื่อกางดู)"""
+    raw_b = get_item_image(item_id)
+    if not raw_b:
+        return None
+    try:
+        im = Image.open(io.BytesIO(raw_b))
+        im.draft("RGB", (960, 960))
+        im = ImageOps.exif_transpose(im).convert("RGB")
+        im.thumbnail((480, 480), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=80)
+        return buf.getvalue()
+    except Exception:
+        return raw_b
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_items_df():
+    df = pd.DataFrame(list(db.items.find({}, {"_id": 0, "image": 0})))
+    if not df.empty:
+        df['quantity'] = pd.to_numeric(df['quantity'], errors='coerce').fillna(0).astype(int)
+        df['orig_quantity'] = pd.to_numeric(df.get('orig_quantity', df['quantity']), errors='coerce').fillna(0).astype(int)
+        df['alert_zero'] = pd.to_numeric(df.get('alert_zero', 0), errors='coerce').fillna(0).astype(int)
+        df['note'] = df['note'].fillna("") if 'note' in df.columns else ""
+    return df
+
+@st.cache_data(ttl=120, show_spinner=False)
+def get_display_name_map():
+    return {d["username"]: (d.get("display_name") or "") for d in db.user_profiles.find({}, {"_id": 0, "username": 1, "display_name": 1})}
+
+def get_display_name(username):
+    if not username:
+        return ""
+    return get_display_name_map().get(username) or username
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_tech_users_df():
+    return pd.DataFrame(list(db.tech_users.find({}, {"_id": 0})))
+
+@st.cache_data(ttl=15, show_spinner=False)
+def get_active_borrows():
+    return list(db.transactions.find({"status": "กำลังยืม"}, {"_id": 0, "borrower_image": 0, "return_image": 0}).sort("id", -1))
+
+@st.cache_data(ttl=15, show_spinner=False)
+def get_pending_reqs():
+    return list(db.requisition_requests.find({"status": "รออนุมัติ"}, {"_id": 0}).sort("id", -1))
+
+@st.cache_data(ttl=15, show_spinner=False)
+def get_inspection_count(category, today_str):
+    return db.inspections.count_documents({"category": category, "inspection_date": {"$regex": f"^{today_str}"}})
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_tx_history(limit=5000):
+    return list(db.transactions.find({}, {"_id": 0, "borrower_image": 0, "return_image": 0}).sort("id", -1).limit(limit))
+
+@st.cache_data(ttl=30, show_spinner=False)
+def build_tx_history_df():
+    """ตารางประวัติยืม-คืนพร้อมใช้ (แคช 30 วินาที) ไม่ต้องสร้างใหม่ทุกครั้งที่หน้ารีรัน"""
+    _items = get_items_df()
+    _names = dict(zip(_items["id"], _items["name"])) if not _items.empty else {}
+    return pd.DataFrame([{
+        "รหัส": t["id"],
+        "ชื่ออุปกรณ์": _names.get(t["item_id"], "Unknown"),
+        "จำนวน": t.get("quantity", 1),
+        "ผู้ยืม": t.get("borrower_name"),
+        "ผู้ให้ยืม": get_display_name(t.get("giver_name")),
+        "ผู้รับคืน": get_display_name(t.get("receiver_name")),
+        "วันที่ยืม": t.get("borrow_date"),
+        "วันที่คืน": t.get("return_date"),
+        "สถานะ": t.get("status"),
+    } for t in get_tx_history()])
+
+@st.cache_data(ttl=600, max_entries=300, show_spinner=False)
+def get_tx_image(tx_id):
+    d = db.transactions.find_one({"id": tx_id}, {"_id": 0, "borrower_image": 1})
+    return b64_to_bytes(d.get("borrower_image")) if d else None
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_inspections_list(limit=1000):
+    return list(db.inspections.find({}, {"_id": 0, "photos": 0}).sort("id", -1).limit(limit))
+
+def get_recent_reductions(inspections, days=7):
+    """คืนรายการอุปกรณ์ที่ถูกปรับลดจำนวนจากการตรวจเช็ค/แก้ไขในช่วง N วันล่าสุด (ช่าง + สระว่ายน้ำ) เรียงใหม่สุดก่อน"""
+    rows = []
+    cutoff = pd.Timestamp(get_now_str("%Y-%m-%d %H:%M:%S")) - pd.Timedelta(days=days)
+    for rec in inspections:  # inspections เรียงใหม่สุดก่อนอยู่แล้ว
+        cat = rec.get("category")
+        if cat not in ("อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"):
+            continue
+        when = pd.to_datetime(rec.get("inspection_date"), errors="coerce")
+        if pd.isna(when) or when < cutoff:
+            continue
+        found = []
+        if isinstance(rec.get("changes"), list):
+            for c in rec["changes"]:
+                try:
+                    if int(c["new_qty"]) < int(c["old_qty"]):
+                        found.append((c.get("name", "-"), int(c["old_qty"]), int(c["new_qty"]), c.get("reason", "")))
+                except (KeyError, TypeError, ValueError):
+                    continue
+        else:
+            # ข้อมูลเก่าที่ยังไม่มีฟิลด์ changes: ดึงจากข้อความ "ชื่อ: ปรับจาก X เหลือ Y" (เฉพาะสระว่ายน้ำ)
+            txt = str(rec.get("details", "")).split("|")[-1].replace("การเปลี่ยนแปลง:", "")
+            for part in txt.split(", "):
+                m = re.match(r"^\s*(.*?):\s*ปรับจาก (\d+) เหลือ (\d+)\s*$", part)
+                if m and int(m.group(3)) < int(m.group(2)):
+                    found.append((m.group(1).strip(), int(m.group(2)), int(m.group(3)), "ปรับจำนวน"))
+        for name, old_q, new_q, reason in found:
+            rows.append({
+                "วันที่ตรวจ": when.strftime("%d/%m/%Y %H:%M"), "อุปกรณ์": name, "หมวดหมู่": cat,
+                "จำนวนเดิม": old_q, "จำนวนใหม่": new_q, "ลดลง": old_q - new_q,
+                "สาเหตุ": reason or "ปรับจำนวน", "ผู้ตรวจ": get_display_name(rec.get("tech_name", "-")),
+            })
+    return rows
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_recent_reductions_cached(days=7):
+    return get_recent_reductions(get_inspections_list(), days=days)
+
+def clear_inspection_cache():
+    get_inspections_list.clear()
+    get_recent_reductions_cached.clear()
+
+@st.cache_data(ttl=600, max_entries=100, show_spinner=False)
+def get_inspection_photos(insp_id):
+    doc = db.inspections.find_one({"id": insp_id}, {"_id": 0, "photos": 1})
+    raw = doc.get("photos") if doc else None
+    if not raw or not str(raw).strip():
+        return []
+    return [b for b in (b64_to_bytes(p) for p in str(raw).split("|||")) if b]
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_req_history(limit=300):
+    return list(db.requisition_requests.find({"status": {"$ne": "รออนุมัติ"}}, {"_id": 0}).sort("id", -1).limit(limit))
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_my_reqs(username):
+    return list(db.requisition_requests.find({"tech_name": username}, {"_id": 0}).sort("id", -1).limit(200))
+
+def clear_tx_cache():
+    get_active_borrows.clear()
+    get_tx_history.clear()
+    build_tx_history_df.clear()
+
+def clear_req_cache():
+    get_pending_reqs.clear()
+    get_req_history.clear()
+    get_my_reqs.clear()
+
+def refresh_items(images=False):
+    get_items_df.clear()
+    if images:
+        get_image_store.clear()
+        get_item_thumb.clear()
+
+def done(msg, icon="✅"):
+    st.session_state["_flash"] = (msg, icon)
+    st.rerun()
+
+def close_quick_edit():
+    st.session_state.pop("quick_edit_id", None)
+    st.session_state.items_tbl_ver = st.session_state.get("items_tbl_ver", 0) + 1
+
+def nz(v):
+    return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)
+
+def parse_tech_txt_content(text_content):
+    tech_list = []
+    u, p = None, None
+    for line in text_content.splitlines():
+        line_s = line.strip()
+        if not line_s:
+            continue
+        if "username" in line_s:
+            m = re.search(r'["\']([^"\']+)["\']', line_s)
+            if m:
+                u = m.group(1)
+        elif "password" in line_s:
+            m = re.search(r'["\']([^"\']+)["\']', line_s)
+            if m:
+                p = m.group(1)
+        if u and p:
+            tech_list.append((u, p))
+            u, p = None, None
+    return tech_list
+
+def esc(text):
+    return _html.escape(str(text))
+
+# =====================================================================
+#  ALARM ANALYTICS DASHBOARD (Water Alarm / Fire Alarm) - กราฟ Chart.js
+# =====================================================================
+ALARM_BUCKET_COLORS = ["#ef4444", "#f59e0b", "#3b82f6", "#8b5cf6", "#10b981"]
+WATER_ZONES = [("A", "Transferpump A"), ("B", "Transferpump B"), ("C", "Transferpump C"),
+               ("D", "Transferpump D"), ("UG", "Pool Ug Pump")]
+WATER_ZONE_NAME = dict(WATER_ZONES)
+FIRE_ZONE_NAME = {
+    "A": "อาคาร A", "B": "อาคาร B", "C": "อาคาร C", "D": "อาคาร D",
+    "CLUB": "สโมสร / Pavilion", "LIBRARY": "ห้องสมุด", "ST": "บันไดหนีไฟ (ST Zone)", "UNKNOWN": "ไม่สามารถระบุโซนได้",
+}
+FIRE_BUCKETS = [("A", "อาคาร A"), ("B", "อาคาร B"), ("C", "อาคาร C"), ("D", "อาคาร D"), ("OTHER", "สโมสร/บันได/อื่นๆ")]
+TH_MONTH_OPTS = ["ALL", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12"]
+TH_MONTH_NAME = {"ALL": "ทุกเดือน (All Months)", "01": "มกราคม", "02": "กุมภาพันธ์", "03": "มีนาคม", "04": "เมษายน",
+                 "05": "พฤษภาคม", "06": "มิถุนายน", "07": "กรกฎาคม", "08": "สิงหาคม", "09": "กันยายน",
+                 "10": "ตุลาคม", "11": "พฤศจิกายน", "12": "ธันวาคม"}
+
+def norm_water_loc(raw_loc):
+    """แปลงชื่อจุดตรวจน้ำจากหลายรูปแบบ (A / PUMP A / TransferpumpA / UNDERGROUND / PAVILION) ให้เป็น A,B,C,D,UG"""
+    u = str(raw_loc).upper().strip()
+    if any(k in u for k in ("UNDERGROUND", "PAVILION", "POOL")):
+        return "UG"
+    u = re.sub(r"TRANSFERPUMP|PUMP", "", u).strip()
+    return u if u in ("A", "B", "C", "D") else (u or "-")
+
+def classify_fire_zone(text):
+    """จัดข้อความตำแหน่ง Fire Alarm เข้าโซน A,B,C,D,CLUB,LIBRARY,ST,UNKNOWN"""
+    t = str(text)
+    u = t.upper()
+    for k in ("A", "B", "C", "D"):
+        if f"อาคาร {k}" in t or f"BUILDING {k}" in u or f"BLDG{k}" in u:
+            return k
+    if "สโมสร" in t or "CLUB" in u or "PAVILION" in u:
+        return "CLUB"
+    if "ห้องสมุด" in t or "LIBRARY" in u:
+        return "LIBRARY"
+    if "ST" in u or "บันไดหนีไฟ" in t:
+        return "ST"
+    return "UNKNOWN"
+
+
+# =====================================================================
+#  SOLAR ANALYTICS (ข้อมูลจาก Google Sheets: Solar_Data_Log) - กราฟสไตล์ Neon Glass
+# =====================================================================
+SOLAR_SHEET_ID_DEFAULT = "1FQHhjrzsnK3a1_StCgb0dbOA_lywbhlDv7TgNHYusF8"
+SOLAR_SHEET_GID_DEFAULT = "0"
+
+@st.cache_data(ttl=120, show_spinner=False)
+def load_solar_sheet(sheet_id, gid):
+    """ดึงชีตเป็น CSV (ชีตต้องแชร์แบบ Anyone with the link = Viewer) คืนค่า (DataFrame|None, ข้อความผิดพลาด)"""
+    if requests is None:
+        return None, "ยังไม่ได้ติดตั้งไลบรารี requests"
+    url = f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+    try:
+        r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+        if r.status_code != 200:
+            return None, f"Google ตอบกลับ HTTP {r.status_code} (ตรวจสอบว่าแชร์ชีตเป็น Anyone with the link)"
+        if "text/html" in r.headers.get("Content-Type", ""):
+            return None, "ชีตไม่ได้เปิดสาธารณะ (ต้องตั้งค่าแชร์เป็น Anyone with the link: Viewer)"
+        return pd.read_csv(io.StringIO(r.content.decode("utf-8-sig"))), ""
+    except Exception as e:
+        return None, str(e)
+
+def _solar_find_col(cols, pred):
+    """หาชื่อคอลัมน์แรกที่ตรงเงื่อนไข (ไม่สนใจตัวพิมพ์ เว้นวรรค _ - และวงเล็บ)"""
+    for c in cols:
+        n = re.sub(r"[\s_\-()]", "", str(c).lower())
+        if pred(n):
+            return c
+    return None
+
+SOLAR_COL_RULES = {
+    "ts":     lambda n: "timestamp" in n or "datetime" in n or n in ("time", "date") or "วัน" in n,
+    "soc":    lambda n: "soc" in n,
+    "vbat":   lambda n: ("vbat" in n or "battv" in n or "batteryv" in n or ("batt" in n and "volt" in n)
+                         or ("แรงดัน" in n and "pv" not in n)) and "pv" not in n,
+    "status": lambda n: ("status" in n or "state" in n or "สถานะ" in n) and "pv" not in n and "grid" not in n and "load" not in n,
+    "pvi":    lambda n: "pv" in n and ("curr" in n or "amp" in n or "กระแส" in n or n.endswith("a")) and "power" not in n,
+    "pv":     lambda n: "pv" in n and "curr" not in n and "amp" not in n and "volt" not in n and "กระแส" not in n
+                        and ("power" in n or n.endswith("w") or "กำลัง" in n or "พลัง" in n),
+    "load_pct": lambda n: "load" in n and ("%" in n or "pct" in n or "percent" in n) or ("โหลด" in n and "%" in n),
+    "load":   lambda n: ("load" in n or "โหลด" in n) and "pv" not in n and "%" not in n and "pct" not in n and "percent" not in n,
+    "grid":   lambda n: "grid" in n or "กริด" in n,
+    "temp":   lambda n: "temp" in n or "อุณหภูมิ" in n,
+}
+SOLAR_REQUIRED = ("ts", "soc", "vbat", "pv", "pvi", "load")
+SOLAR_LABELS = {  # ชื่อคอลัมน์ที่แสดงในตาราง (ตามรูปที่ใช้งาน)
+    "วัน-เวลา": "วัน-เวลา", "soc": "SOC (%)", "vbat": "แรงดันแบต (V)", "status": "สถานะแบต",
+    "pv": "กำลังแผง PV (W)", "pvi": "กระแส PV (A)", "load": "โหลด AC (W)", "load_pct": "โหลด (%)",
+    "grid": "ไฟ Grid (W)", "temp": "อุณหภูมิ (°C)",
+}
+
+def prep_solar_df(df, date_order="auto"):
+    """แมปคอลัมน์ของชีตโซลาร์ (จากชื่อหัวตาราง) เป็นค่ามาตรฐาน; date_order: auto | dmy | mdy"""
+    cols = list(df.columns)
+    found = {k: _solar_find_col(cols, rule) for k, rule in SOLAR_COL_RULES.items()}
+    missing = [k for k in SOLAR_REQUIRED if found.get(k) is None]
+    if missing:
+        return None, "ไม่พบคอลัมน์: " + ", ".join(missing) + " (หัวตารางที่อ่านได้: " + ", ".join(map(str, cols)) + ")"
+    d = pd.DataFrame(index=df.index)
+    for k, src_col in found.items():
+        if src_col is not None:
+            d[k] = df[src_col]
+    for c in ("vbat", "soc", "pv", "pvi", "load", "load_pct", "grid", "temp"):
+        if c in d.columns:
+            d[c] = pd.to_numeric(d[c], errors="coerce")
+    if "status" in d.columns:
+        d["status"] = d["status"].astype(str).str.strip().str.upper().replace({"NAN": "-", "": "-"})
+    ts = d["ts"].astype(str).str.strip()
+    dayfirst = True  # ค่าเริ่มต้นแบบไทย วัน/เดือน/ปี
+    if date_order == "mdy":
+        dayfirst = False
+    elif date_order == "auto":
+        parts = ts.str.extract(r"^(\d{1,2})/(\d{1,2})/")
+        a_ = pd.to_numeric(parts[0], errors="coerce")
+        b_ = pd.to_numeric(parts[1], errors="coerce")
+        if (a_ > 12).any():
+            dayfirst = True
+        elif (b_ > 12).any():
+            dayfirst = False
+    d["dt"] = pd.to_datetime(ts, dayfirst=dayfirst, errors="coerce")
+    d = d.dropna(subset=["dt", "pv", "load"]).sort_values("dt").reset_index(drop=True)
+    if d.empty:
+        return None, "อ่านวัน-เวลาหรือค่าพลังงานจากชีตไม่ได้"
+    return d, ""
+
+def solar_age_seconds(updated_str):
+    """อายุของข้อมูลโซลาร์ (วินาที) จากข้อความเวลา YYYY-MM-DD HH:MM:SS; คืน None ถ้าอ่านไม่ได้"""
+    try:
+        return (pd.Timestamp(get_now_str("%Y-%m-%d %H:%M:%S")) - pd.Timestamp(str(updated_str))).total_seconds()
+    except Exception:
+        return None
+
+def fmt_age_th(sec):
+    sec = max(int(sec), 0)
+    if sec < 3600:
+        return f"{sec // 60} นาที"
+    if sec < 86400:
+        return f"{sec // 3600} ชั่วโมง"
+    return f"{sec // 86400} วัน"
+
+def get_solar_sheet_df():
+    """โหลดข้อมูลชีตโซลาร์ตามค่าที่ตั้งไว้ในกล่อง 'แหล่งข้อมูล' (หรือไฟล์ CSV ที่อัปโหลด) คืนค่า (DataFrame|None, ข้อความผิดพลาด)"""
+    sid = (st.session_state.get("solar_sheet_id") or SOLAR_SHEET_ID_DEFAULT).strip()
+    gid = (st.session_state.get("solar_sheet_gid") or SOLAR_SHEET_GID_DEFAULT).strip() or "0"
+    order = st.session_state.get("solar_date_order", "auto")
+    up = st.session_state.get("solar_csv_upload")
+    if up is not None:
+        try:
+            up.seek(0)
+            raw_df, err = pd.read_csv(up), ""
+        except Exception as e:
+            raw_df, err = None, str(e)
+    else:
+        raw_df, err = load_solar_sheet(sid, gid)
+    if raw_df is None:
+        return None, err
+    return prep_solar_df(raw_df, order)
+
+def _solar_charts_html(spec):
+    """กราฟ Neon Glass: เกจครึ่งวงกลม 3 ตัว + Power Flow + แบตเตอรี่ + พลังงานรายชั่วโมง + สมดุลพลังงาน + PV vs Current"""
+    payload = json.dumps(spec, ensure_ascii=False).replace("</", "<\\/")
+    tpl = """
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;font-family:'IBM Plex Sans Thai','Segoe UI',system-ui,sans-serif;}
+html,body{overflow:hidden;}
+body{background:transparent;color:#f1f5f9;padding:2px;}
+.row{display:grid;gap:14px;margin-bottom:14px;}
+.r3{grid-template-columns:repeat(3,1fr);}.r2{grid-template-columns:repeat(2,1fr);}.r1{grid-template-columns:1fr;}
+@media (max-width:760px){.r3,.r2{grid-template-columns:1fr;}}
+.card{position:relative;overflow:hidden;background:linear-gradient(145deg,rgba(255,255,255,.09),rgba(14,24,42,.62));border:1px solid rgba(255,255,255,.16);
+  border-radius:16px;padding:14px 16px;box-shadow:0 10px 30px rgba(0,10,30,.38),inset 0 1px 0 rgba(255,255,255,.2);animation:up .7s cubic-bezier(.2,.8,.2,1) backwards;}
+.card::before{content:"";position:absolute;inset:0 0 auto 0;height:2px;background:var(--ac,#22d3ee);opacity:.8;box-shadow:0 0 14px var(--ac,#22d3ee);}
+@keyframes up{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+.ttl{font-size:.74rem;color:#cbd5e1;font-weight:600;margin-bottom:6px;letter-spacing:.2px;}
+.box{position:relative;width:100%;height:250px;}
+.g{height:150px;}
+.gv{position:absolute;left:0;right:0;bottom:6px;text-align:center;}
+.gv b{font-size:1.55rem;font-weight:800;color:var(--ac);text-shadow:0 0 16px var(--ac);}
+.gv span{display:block;font-size:.72rem;color:#94a3b8;margin-top:1px;}
+#err{display:none;color:#fbbf24;font-size:.85rem;padding:10px;}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;}}
+</style></head><body>
+<div id="err">⚠️ โหลด Chart.js ไม่สำเร็จ (ต้องเชื่อมต่ออินเทอร์เน็ตเพื่อแสดงกราฟ)</div>
+<div class="row r3">
+  <div class="card" style="--ac:#34d399;animation-delay:.05s"><div class="ttl" id="gt0"></div><div class="box g"><canvas id="g0"></canvas><div class="gv"><b id="gn0"></b><span id="gs0"></span></div></div></div>
+  <div class="card" style="--ac:#fbbf24;animation-delay:.12s"><div class="ttl" id="gt1"></div><div class="box g"><canvas id="g1"></canvas><div class="gv"><b id="gn1"></b><span id="gs1"></span></div></div></div>
+  <div class="card" style="--ac:#22d3ee;animation-delay:.19s"><div class="ttl" id="gt2"></div><div class="box g"><canvas id="g2"></canvas><div class="gv"><b id="gn2"></b><span id="gs2"></span></div></div></div>
+</div>
+<div class="row r1"><div class="card" style="--ac:#fbbf24;animation-delay:.26s"><div class="ttl">POWER FLOW · กำลังไฟจากแผงโซลาร์ เทียบกับโหลดใช้งาน (W)</div><div class="box"><canvas id="c1"></canvas></div></div></div>
+<div class="row r2">
+  <div class="card" style="--ac:#a78bfa;animation-delay:.33s"><div class="ttl">BATTERY · แรงดันแบตเตอรี่ (V) และ SOC (%)</div><div class="box"><canvas id="c2"></canvas></div></div>
+  <div class="card" style="--ac:#22d3ee;animation-delay:.40s"><div class="ttl" id="t3"></div><div class="box"><canvas id="c3"></canvas></div></div>
+</div>
+<div class="row r2">
+  <div class="card" style="--ac:#34d399;animation-delay:.47s"><div class="ttl">ENERGY BALANCE · สมดุลพลังงานของช่วงที่เลือก (kWh)</div><div class="box"><canvas id="c4"></canvas></div></div>
+  <div class="card" style="--ac:#f472b6;animation-delay:.54s"><div class="ttl">PV EFFICIENCY · กำลังแผง (W) เทียบกับกระแสชาร์จ (A)</div><div class="box"><canvas id="c5"></canvas></div></div>
+</div>
+<script>
+const S=__PAYLOAD__;
+if(typeof Chart==='undefined'){document.getElementById('err').style.display='block';}
+else{
+Chart.defaults.color='#94a3b8';Chart.defaults.animation={duration:1300,easing:'easeOutQuart'};
+const grid={color:'rgba(148,163,184,.13)'};
+const tip={backgroundColor:'rgba(8,18,34,.92)',borderColor:'rgba(255,255,255,.2)',borderWidth:1,titleColor:'#f1f5f9',bodyColor:'#cbd5e1',padding:10,cornerRadius:10};
+const leg={labels:{color:'#94a3b8',usePointStyle:true,pointStyle:'rectRounded',boxWidth:8,font:{size:11}}};
+function grad(ctx,c,a0,a1){const g=ctx.createLinearGradient(0,0,0,250);g.addColorStop(0,c.replace('1)',a0+')'));g.addColorStop(1,c.replace('1)',a1+')'));return g;}
+// เกจครึ่งวงกลม
+S.gauges.forEach((g,i)=>{
+  document.getElementById('gt'+i).textContent=g.title;document.getElementById('gs'+i).textContent=g.sub;
+  const out=document.getElementById('gn'+i),t0=performance.now();
+  const f=n=>{const p=Math.min(1,(n-t0)/1300),e=1-Math.pow(1-p,3);out.textContent=(g.val*e).toFixed(g.dec)+g.unit;if(p<1)requestAnimationFrame(f);};requestAnimationFrame(f);
+  new Chart(document.getElementById('g'+i),{type:'doughnut',data:{datasets:[{data:[Math.min(g.val,g.max),Math.max(g.max-g.val,0)],backgroundColor:[g.color,'rgba(148,163,184,.14)'],borderWidth:0,borderRadius:8}]},
+    options:{responsive:true,maintainAspectRatio:false,rotation:-90,circumference:180,cutout:'74%',plugins:{legend:{display:false},tooltip:{enabled:false}}}});
+});
+const xs={ticks:{color:'#94a3b8',maxRotation:0,autoSkip:true,maxTicksLimit:10},grid:grid};
+const ctx1=document.getElementById('c1').getContext('2d');
+new Chart(ctx1,{type:'line',data:{labels:S.labels,datasets:[
+  {label:'PV Power (W)',data:S.pv,borderColor:'rgba(251,191,36,1)',backgroundColor:grad(ctx1,'rgba(251,191,36,1)','.55','.02'),fill:true,tension:.38,pointRadius:0,pointHoverRadius:5,borderWidth:2.5},
+  {label:'Load (W)',data:S.load,borderColor:'rgba(34,211,238,1)',backgroundColor:grad(ctx1,'rgba(34,211,238,1)','.30','.02'),fill:true,tension:.38,pointRadius:0,pointHoverRadius:5,borderWidth:2.5}]},
+  options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:leg,tooltip:tip},scales:{x:xs,y:{beginAtZero:true,ticks:{color:'#94a3b8'},grid:grid}}}});
+new Chart(document.getElementById('c2'),{type:'line',data:{labels:S.labels,datasets:[
+  {label:'Vbat (V)',data:S.vbat,borderColor:'#a78bfa',backgroundColor:'rgba(167,139,250,.15)',fill:true,tension:.35,pointRadius:0,pointHoverRadius:5,borderWidth:2.5,yAxisID:'y'},
+  {label:'SOC (%)',data:S.soc,borderColor:'#34d399',stepped:true,pointRadius:0,borderWidth:2.5,yAxisID:'y1'}]},
+  options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:leg,tooltip:tip},
+  scales:{x:xs,y:{ticks:{color:'#c4b5fd'},grid:grid,suggestedMin:S.vmin,suggestedMax:S.vmax},y1:{position:'right',min:0,max:100,ticks:{color:'#6ee7b7'},grid:{drawOnChartArea:false}}}}});
+document.getElementById('t3').textContent=S.hourTitle;
+new Chart(document.getElementById('c3'),{type:'bar',data:{labels:S.hours,datasets:[
+  {label:'PV (kWh)',data:S.hourPv,backgroundColor:'rgba(251,191,36,.85)',borderRadius:6},
+  {label:'Load (kWh)',data:S.hourLoad,backgroundColor:'rgba(34,211,238,.85)',borderRadius:6}]},
+  options:{responsive:true,maintainAspectRatio:false,plugins:{legend:leg,tooltip:tip},scales:{x:{ticks:{color:'#94a3b8'},grid:{display:false}},y:{beginAtZero:true,ticks:{color:'#94a3b8'},grid:grid}}}});
+new Chart(document.getElementById('c4'),{type:'doughnut',data:{labels:S.balLabels,datasets:[{data:S.balData,backgroundColor:['#34d399','#fbbf24','#f87171'],borderColor:'rgba(10,22,40,.9)',borderWidth:3,hoverOffset:8}]},
+  options:{responsive:true,maintainAspectRatio:false,cutout:'62%',plugins:{legend:{position:'bottom',labels:leg.labels},tooltip:tip}}});
+new Chart(document.getElementById('c5'),{type:'scatter',data:{datasets:[{label:'PV Power vs Current',data:S.scatter,backgroundColor:'rgba(244,114,182,.7)',borderColor:'rgba(244,114,182,1)',pointRadius:4,pointHoverRadius:7}]},
+  options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{...tip,callbacks:{label:c=>c.raw.y+' W @ '+c.raw.x+' A'}}},
+  scales:{x:{title:{display:true,text:'PV Current (A)',color:'#94a3b8'},ticks:{color:'#94a3b8'},grid:grid},y:{title:{display:true,text:'PV Power (W)',color:'#94a3b8'},ticks:{color:'#94a3b8'},grid:grid}}}});
+}
+function __fit(){try{const h=Math.ceil(document.body.getBoundingClientRect().height)+8;
+  if(window.frameElement){window.frameElement.style.height=h+'px';window.frameElement.setAttribute('height',h);}}catch(e){}}
+window.addEventListener('load',__fit);window.addEventListener('resize',__fit);setTimeout(__fit,250);setTimeout(__fit,1400);
+</script></body></html>
+"""
+    return tpl.replace("__PAYLOAD__", payload)
+
+def render_solar_dashboard(d_all):
+    """แดชบอร์ดโซลาร์จากชีต: ตัวกรองวัน + KPI + กราฟ Neon Glass + ตารางข้อมูล"""
+    import numpy as np
+    d_all = d_all.copy()
+    d_all["date"] = d_all["dt"].dt.strftime("%Y-%m-%d")
+    date_opts = ["ALL"] + sorted(d_all["date"].unique().tolist(), reverse=True)
+    c1, c2 = st.columns([1.2, 3])
+    sel_date = c1.selectbox("เลือกวันที่ (Date)", date_opts, key="solar_dash_date",
+                            format_func=lambda v: "ทุกวันที่มีข้อมูล (All)" if v == "ALL" else v)
+    d = d_all if sel_date == "ALL" else d_all[d_all["date"] == sel_date]
+    d = d.reset_index(drop=True)
+    if d.empty:
+        st.info("ไม่มีข้อมูลในวันที่เลือก")
+        return
+    c2.caption(f"📊 ข้อมูล {len(d):,} จุด · ตั้งแต่ {d['dt'].iloc[0].strftime('%d/%m/%Y %H:%M')} ถึง {d['dt'].iloc[-1].strftime('%d/%m/%Y %H:%M')}")
+
+    # ---- คำนวณพลังงาน (kWh) ด้วย trapezoid; ข้ามช่วงที่ข้อมูลขาดนานเกิน 15 นาที ----
+    dt_h = d["dt"].diff().dt.total_seconds().div(3600)
+    ok = dt_h.between(0, 0.25)
+    pv_avg = (d["pv"] + d["pv"].shift()) / 2
+    ld_avg = (d["load"] + d["load"].shift()) / 2
+    e_pv = (pv_avg * dt_h).where(ok, 0).fillna(0) / 1000
+    e_ld = (ld_avg * dt_h).where(ok, 0).fillna(0) / 1000
+    e_direct = (np.minimum(pv_avg, ld_avg) * dt_h).where(ok, 0).fillna(0) / 1000
+    e_surplus = (np.maximum(pv_avg - ld_avg, 0) * dt_h).where(ok, 0).fillna(0) / 1000
+    e_deficit = (np.maximum(ld_avg - pv_avg, 0) * dt_h).where(ok, 0).fillna(0) / 1000
+    tot_pv, tot_ld = float(e_pv.sum()), float(e_ld.sum())
+    coverage = (float(e_direct.sum()) / tot_ld * 100) if tot_ld > 0 else 0.0
+
+    i_pk = int(d["pv"].idxmax())
+    i_ld = int(d["load"].idxmax())
+    last = d.iloc[-1]
+
+    # ---- KPI cards (ตัวเลขนับขึ้นด้วย .cnt เมื่อเป็นจำนวนเต็ม) ----
+    def kpi(lbl, icon, val_html, sub, color="#FFFFFF"):
+        return (f'<div class="glass-kpi"><div class="top"><span class="lbl">{lbl}</span><span class="ic-badge">{icon}</span></div>'
+                f'<div class="val" style="color:{color} !important;">{val_html}</div><div class="sub">{sub}</div></div>')
+    cards = "".join([
+        kpi("PV PEAK (กำลังแผงสูงสุด)", "☀️", f'<span class="cnt" style="--n:{int(d.loc[i_pk, "pv"])}"></span> W', f'เวลา {d.loc[i_pk, "dt"].strftime("%H:%M")} · กระแส {d.loc[i_pk, "pvi"]:.1f} A', "#FBBF24"),
+        kpi("PV ENERGY (พลังงานจากแผง)", "⚡", f'{tot_pv:.2f} kWh', f'เฉลี่ย {d["pv"].mean():.0f} W · สะสมจากข้อมูลที่บันทึก', "#FBBF24"),
+        kpi("LOAD ENERGY (พลังงานที่ใช้)", "🏠", f'{tot_ld:.2f} kWh', f'เฉลี่ย {d["load"].mean():.0f} W · พุ่งสูงสุด {int(d.loc[i_ld, "load"])} W @ {d.loc[i_ld, "dt"].strftime("%H:%M")}', "#22D3EE"),
+        kpi("SOLAR COVERAGE (แผงรองรับโหลด)", "🌞", f'<span class="cnt" style="--n:{int(round(coverage))}"></span>%', "สัดส่วนโหลดที่แผงจ่ายได้โดยตรง", "#34D399"),
+        kpi("BATTERY NOW", "🔋", f'<span class="cnt" style="--n:{int(last["soc"])}"></span>% <span style="font-size:1rem;color:#94A3B8;">({last["vbat"]:.2f} V)</span>', f'แรงดัน {d["vbat"].min():.2f} – {d["vbat"].max():.2f} V', "#A78BFA"),
+    ])
+    st.markdown(f'<div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(215px,1fr));">{cards}</div>', unsafe_allow_html=True)
+
+    # ---- เตรียมข้อมูลกราฟ (ลดจุดถ้าเกิน 600 จุดเพื่อให้เบา) ----
+    step = max(1, int(np.ceil(len(d) / 600)))
+    g = d.iloc[::step]
+    multi = d["date"].nunique() > 1
+    labels = g["dt"].dt.strftime("%d/%m %H:%M" if multi else "%H:%M").tolist()
+    hr = d["dt"].shift().dt.hour  # พลังงานของช่วงเวลา นับเข้าชั่วโมงที่ช่วงนั้นเริ่ม
+    hdf = pd.DataFrame({"h": hr, "pv": e_pv, "ld": e_ld}).dropna(subset=["h"])
+    hsum = hdf.groupby("h")[["pv", "ld"]].sum()
+    hours_idx = list(range(int(hsum.index.min()), int(hsum.index.max()) + 1)) if not hsum.empty else []
+    hsum = hsum.reindex(hours_idx, fill_value=0)
+    spec = {
+        "labels": labels,
+        "pv": [round(float(v), 1) for v in g["pv"]], "load": [round(float(v), 1) for v in g["load"]],
+        "vbat": [round(float(v), 2) for v in g["vbat"]], "soc": [round(float(v), 0) for v in g["soc"]],
+        "vmin": round(float(d["vbat"].min()) - 0.3, 1), "vmax": round(float(d["vbat"].max()) + 0.3, 1),
+        "hours": [f"{h:02d}:00" for h in hours_idx],
+        "hourPv": [round(float(v), 3) for v in hsum["pv"]], "hourLoad": [round(float(v), 3) for v in hsum["ld"]],
+        "hourTitle": "HOURLY ENERGY · พลังงานรายชั่วโมง PV เทียบกับโหลด (kWh)" + (" · รวมทุกวัน" if multi else ""),
+        "balLabels": ["แผงจ่ายโหลดโดยตรง", "ส่วนเกิน (ชาร์จแบต)", "ส่วนขาด (ใช้แบต/กริด)"],
+        "balData": [round(float(e_direct.sum()), 3), round(float(e_surplus.sum()), 3), round(float(e_deficit.sum()), 3)],
+        "scatter": [{"x": round(float(a), 1), "y": round(float(b), 0)} for a, b in zip(g["pvi"], g["pv"])],
+        "gauges": [
+            {"title": "BATTERY SOC", "val": float(last["soc"]), "max": 100, "unit": "%", "dec": 0, "color": "#34d399", "sub": f'Vbat {last["vbat"]:.2f} V'},
+            {"title": "PV POWER NOW", "val": float(last["pv"]), "max": max(float(d["pv"].max()) * 1.15, 1), "unit": " W", "dec": 0, "color": "#fbbf24", "sub": f'เทียบกับค่าสูงสุดของช่วงนี้ ({int(d["pv"].max())} W)'},
+            {"title": "AC LOAD NOW", "val": float(last["load"]), "max": 5000, "unit": " W", "dec": 0, "color": "#22d3ee", "sub": "เทียบกับพิกัดอินเวอร์เตอร์ 5,000 W"},
+        ],
+    }
+    chart_html = _solar_charts_html(spec)
+    if hasattr(st, "iframe"):
+        st.iframe(chart_html, height=1170)
+    else:
+        components.html(chart_html, height=1170, scrolling=False)
+
+    # ---- ตารางข้อมูล ----
+    st.markdown("##### 🗂️ ข้อมูลจาก Google Sheets (Solar_Data_Log)")
+    t1, t2 = st.columns([3, 1.2])
+    q = t1.text_input("🔍 ค้นหา", key="solar_dash_search", placeholder="พิมพ์วันที่ เวลา สถานะ หรือค่าที่ต้องการ...", label_visibility="collapsed")
+
+    def _table_view(frame):
+        """เลือกคอลัมน์ตามที่ตกลง จัดรูปแบบ และใส่ '-' ในช่องที่ชีตไม่มีคอลัมน์นั้น"""
+        out = pd.DataFrame(index=frame.index)
+        out["วัน-เวลา"] = frame["dt"].dt.strftime("%Y-%m-%d %H:%M:%S")
+        for key in ("soc", "vbat", "status", "pv", "pvi", "load", "load_pct", "grid", "temp"):
+            out[SOLAR_LABELS[key]] = frame[key] if key in frame.columns else "-"
+        return out
+
+    csv_bytes = _table_view(d_all).to_csv(index=False).encode("utf-8-sig")
+    t2.download_button("📥 โหลด Solar CSV", data=csv_bytes, file_name="solar_log.csv", mime="text/csv", key="solar_dash_dl", use_container_width=True)
+    tv = _table_view(d.sort_values("dt", ascending=False))
+    if q.strip():
+        ql = q.strip().lower()
+        tv = tv[tv.astype(str).apply(lambda r: ql in " ".join(r.values).lower(), axis=1)]
+    st.dataframe(tv.head(100), hide_index=True, use_container_width=True)
+    st.caption(f"แสดง {min(len(tv), 100)} จาก {len(tv):,} รายการล่าสุดตามตัวกรอง")
+
+def show_html_frame(html_str, height):
+    """แสดง HTML แบบ self-contained ใน iframe (รองรับ Streamlit ทั้งรุ่นเก่าและใหม่)"""
+    if hasattr(st, "iframe"):
+        st.iframe(html_str, height=height)
+    else:
+        components.html(html_str, height=height, scrolling=False)
+
+def _vault_html(state, prev, pending):
+    """ตู้เซฟลิ้นชักอัจฉริยะ (CSS+JS): UP = ปลดล็อก/เปิด (0°), DOWN = ล็อก/ปิด (180°)
+    เล่นลำดับ: รับคำสั่ง -> เซอร์โวหมุน -> ปลดสลัก -> ประตูเปิด (หรือย้อนกลับ) ทุกครั้งที่สถานะเปลี่ยน"""
+    tpl = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+*{margin:0;padding:0;box-sizing:border-box;font-family:'IBM Plex Sans Thai','Segoe UI',system-ui,sans-serif;}
+body{background:transparent;color:#e2e8f0;padding:2px;}
+.wrap{border:1px solid rgba(255,255,255,.16);border-radius:16px;padding:12px;background:linear-gradient(145deg,rgba(255,255,255,.08),rgba(10,26,44,.55));box-shadow:0 10px 30px rgba(0,10,30,.4),inset 0 1px 0 rgba(255,255,255,.18);}
+.stage{position:relative;height:290px;border-radius:12px;display:flex;align-items:center;justify-content:center;perspective:1100px;overflow:hidden;
+  background:radial-gradient(60% 70% at 50% 40%,rgba(56,189,248,.16),transparent 70%),#0a1624;}
+.floor{position:absolute;bottom:0;left:0;right:0;height:36px;background:linear-gradient(180deg,transparent,rgba(56,189,248,.10));}
+.safe{position:relative;width:230px;height:236px;border-radius:14px;padding:14px;background:linear-gradient(145deg,#52627a,#1e293b);
+  box-shadow:0 18px 34px rgba(0,0,0,.55),inset 0 2px 0 rgba(255,255,255,.2),inset 0 -3px 8px rgba(0,0,0,.4);}
+.cav{position:absolute;inset:14px;border-radius:8px;background:#08101c;overflow:hidden;box-shadow:inset 0 0 18px rgba(0,0,0,.8);}
+.cav::after{content:"";position:absolute;inset:0;background:radial-gradient(80% 70% at 50% 35%,rgba(125,211,252,.55),rgba(56,189,248,.12) 60%,transparent);opacity:0;transition:opacity .8s;}
+.safe.light .cav::after{opacity:1;animation:flick 3s ease-in-out infinite;}
+@keyframes flick{0%,100%{filter:brightness(1)}50%{filter:brightness(1.25)}}
+.shelf{position:absolute;left:0;right:0;height:3px;background:#334155;}
+.s1{top:46%}.s2{top:84%}
+.item{position:absolute;font-size:30px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.6));transform:translateY(8px);opacity:.25;transition:all .7s .2s;}
+.safe.light .item{opacity:1;transform:none;}
+.i1{left:12%;top:14%}.i2{left:44%;top:14%}.i3{left:72%;top:14%}.i4{left:20%;top:55%}.i5{left:58%;top:55%}
+.mote{position:absolute;width:3px;height:3px;border-radius:50%;background:#bae6fd;opacity:0;}
+.safe.light .mote{animation:float 4s linear infinite;}
+.m1{left:25%;top:80%}.m2{left:50%;top:90%;animation-delay:1.2s!important}.m3{left:75%;top:85%;animation-delay:2.2s!important}
+@keyframes float{0%{transform:translateY(0);opacity:0}20%{opacity:.9}100%{transform:translateY(-120px);opacity:0}}
+.door{position:absolute;inset:14px;border-radius:8px;transform-origin:left center;transition:transform 1.25s cubic-bezier(.65,0,.25,1);
+  background:linear-gradient(145deg,#7587a1,#3b4a62);box-shadow:inset 0 2px 0 rgba(255,255,255,.28),inset 0 -3px 10px rgba(0,0,0,.35),4px 0 12px rgba(0,0,0,.35);}
+.safe.open .door{transform:rotateY(-112deg);}
+.plate{position:absolute;left:50%;top:10px;transform:translateX(-50%);font-size:10px;letter-spacing:2px;color:#cbd5e1;background:rgba(15,23,42,.55);padding:2px 8px;border-radius:4px;}
+.dial{position:absolute;left:50%;top:50%;width:84px;height:84px;margin:-38px 0 0 -42px;border-radius:50%;
+  background:conic-gradient(from 0deg,#94a3b8,#e2e8f0,#64748b,#cbd5e1,#94a3b8,#e2e8f0,#64748b,#cbd5e1,#94a3b8);
+  box-shadow:0 4px 10px rgba(0,0,0,.5),inset 0 0 0 5px #475569,inset 0 0 0 7px rgba(255,255,255,.25);transition:transform 1.3s cubic-bezier(.3,.1,.2,1);}
+.dial::before{content:"";position:absolute;inset:26px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#e2e8f0,#475569);box-shadow:0 2px 4px rgba(0,0,0,.5);}
+.dial i{position:absolute;left:50%;top:50%;width:6px;height:46px;margin:-23px 0 0 -3px;background:#1e293b;border-radius:3px;}
+.dial i:nth-child(2){transform:rotate(60deg)}.dial i:nth-child(3){transform:rotate(120deg)}
+.safe.locked .dial{animation:breathe 3s ease-in-out infinite;}
+@keyframes breathe{0%,100%{box-shadow:0 4px 10px rgba(0,0,0,.5),inset 0 0 0 5px #475569,0 0 0 0 rgba(248,113,113,0)}50%{box-shadow:0 4px 10px rgba(0,0,0,.5),inset 0 0 0 5px #475569,0 0 14px 3px rgba(248,113,113,.35)}}
+.led{position:absolute;right:12px;top:12px;width:13px;height:13px;border-radius:50%;background:#ef4444;box-shadow:0 0 10px #ef4444;transition:background .3s,box-shadow .3s;}
+.safe.unlocked .led{background:#34d399;box-shadow:0 0 12px #34d399;}
+.safe.working .led{background:#fbbf24;box-shadow:0 0 12px #fbbf24;animation:blink .35s steps(2) infinite;}
+@keyframes blink{50%{opacity:.25}}
+.bolt{position:absolute;right:-10px;width:20px;height:16px;border-radius:3px;background:linear-gradient(180deg,#e2e8f0,#94a3b8);box-shadow:0 2px 4px rgba(0,0,0,.5);transition:right .55s cubic-bezier(.5,0,.3,1);}
+.b1{top:22%}.b2{top:48%}.b3{top:74%}
+.safe.unlocked .bolt{right:3px;}
+.handle{position:absolute;left:10px;top:50%;width:8px;height:56px;margin-top:-28px;border-radius:4px;background:linear-gradient(90deg,#cbd5e1,#64748b);box-shadow:0 2px 4px rgba(0,0,0,.5);}
+.row{display:flex;gap:12px;margin-top:12px;flex-wrap:wrap;align-items:stretch;}
+.panel{flex:1;min-width:190px;border:1px solid rgba(255,255,255,.14);border-radius:12px;padding:10px 12px;background:rgba(255,255,255,.05);}
+.ttl{font-size:11px;color:#94a3b8;margin-bottom:6px;letter-spacing:.5px;}
+.status{display:inline-flex;align-items:center;gap:8px;font-weight:600;font-size:15px;padding:3px 12px;border-radius:999px;border:1px solid;}
+.st-lock{color:#fca5a5;border-color:rgba(248,113,113,.5);background:rgba(239,68,68,.14);}
+.st-open{color:#6ee7b7;border-color:rgba(52,211,153,.5);background:rgba(16,185,129,.14);}
+.st-work{color:#fde68a;border-color:rgba(251,191,36,.5);background:rgba(245,158,11,.14);}
+.note{font-size:12px;color:#94a3b8;margin-top:6px;min-height:16px;}
+.gauge{position:relative;width:170px;height:124px;margin:0 auto;}
+.gauge svg{width:100%;height:96px;overflow:visible;}
+.needle{transform-origin:85px 85px;transition:transform 1.4s cubic-bezier(.4,.1,.2,1);}
+.ang{position:absolute;left:0;right:0;bottom:0;text-align:center;font-size:19px;font-weight:600;color:#f1f5f9;}
+.steps{list-style:none;display:grid;gap:5px;font-size:12.5px;color:#94a3b8;}
+.steps li{display:flex;align-items:center;gap:8px;transition:color .3s;}
+.steps li::before{content:"";width:9px;height:9px;border-radius:50%;background:#334155;transition:all .3s;flex:none;}
+.steps li.on{color:#fde68a;}.steps li.on::before{background:#fbbf24;box-shadow:0 0 8px #fbbf24;}
+.steps li.done{color:#a7f3d0;}.steps li.done::before{background:#34d399;}
+button{margin-top:8px;font:inherit;font-size:12.5px;color:#e2e8f0;cursor:pointer;padding:6px 12px;border-radius:8px;border:1px solid rgba(255,255,255,.26);background:linear-gradient(180deg,rgba(255,255,255,.16),rgba(10,30,52,.4));}
+button:hover{border-color:rgba(186,230,253,.7);}
+.laser{position:absolute;left:8%;right:8%;top:6%;height:2px;border-radius:2px;background:linear-gradient(90deg,transparent,#38bdf8,transparent);box-shadow:0 0 14px #38bdf8;opacity:0;pointer-events:none;z-index:5;}
+.stage.scan .laser{opacity:1;animation:scan 1.1s ease-in-out infinite alternate;}
+@keyframes scan{from{top:6%}to{top:92%}}
+.stamp{position:absolute;top:12px;left:50%;transform:translateX(-50%);padding:4px 16px;border:2px solid;border-radius:8px;font-weight:700;letter-spacing:3px;font-size:14px;opacity:0;pointer-events:none;z-index:6;}
+.stamp.ok{color:#6ee7b7;border-color:#34d399;background:rgba(16,185,129,.16);}
+.stamp.lk{color:#fca5a5;border-color:#f87171;background:rgba(239,68,68,.16);}
+.stamp.show{animation:stampIn 1.7s ease forwards;}
+@keyframes stampIn{0%{opacity:0;transform:translateX(-50%) scale(1.9)}14%{opacity:1;transform:translateX(-50%) scale(1)}78%{opacity:1}100%{opacity:0;transform:translateX(-50%) scale(1)}}
+.safe.shake{animation:shake .38s;}
+@keyframes shake{0%,100%{transform:none}20%{transform:translateX(-5px)}40%{transform:translateX(5px)}60%{transform:translateX(-3px)}80%{transform:translateX(3px)}}
+.chips{display:grid;gap:5px;font-size:12px;}
+.chip{display:flex;align-items:center;gap:7px;color:#cbd5e1;animation:chipIn .5s ease backwards;}
+.chip b{font-weight:600;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid;}
+.chip b.u{color:#6ee7b7;border-color:rgba(52,211,153,.5);}.chip b.d{color:#fca5a5;border-color:rgba(248,113,113,.5);}
+.chip span{color:#94a3b8;}
+@keyframes chipIn{from{opacity:0;transform:translateX(-10px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition-duration:.01s!important;}}
+</style></head><body><div class="wrap">
+<div class="stage" id="stage"><div class="floor"></div><div class="laser"></div><div class="stamp" id="stamp"></div>
+  <div class="safe locked" id="safe">
+    <div class="cav"><div class="shelf s1"></div><div class="shelf s2"></div>
+      <div class="item i1">🔧</div><div class="item i2">🔨</div><div class="item i3">🪛</div><div class="item i4">📦</div><div class="item i5">🔦</div>
+      <div class="mote m1"></div><div class="mote m2"></div><div class="mote m3"></div></div>
+    <div class="door"><div class="plate">SMART DRAWER</div><div class="led"></div>
+      <div class="dial" id="dial"><i></i><i></i><i></i></div><div class="handle"></div>
+      <div class="bolt b1"></div><div class="bolt b2"></div><div class="bolt b3"></div></div>
+  </div>
+</div>
+<div class="row">
+  <div class="panel"><div class="ttl">สถานะตู้</div><span class="status st-lock" id="st">LOCK · ล็อกอยู่</span><div class="note" id="note"></div>
+    <button id="demo">▶ ทดสอบอนิเมชัน (ไม่ส่งคำสั่งจริง)</button> <button id="snd">🔇 เสียง: ปิด</button></div>
+  <div class="panel"><div class="ttl">มุมเซอร์โว (SERVO ANGLE)</div>
+    <div class="gauge"><svg viewBox="0 0 170 96"><path d="M10 85 A75 75 0 0 1 160 85" fill="none" stroke="#1e293b" stroke-width="12" stroke-linecap="round"/>
+      <path d="M10 85 A75 75 0 0 1 85 10" fill="none" stroke="#34d399" stroke-width="12" stroke-linecap="round" opacity=".85"/>
+      <path d="M85 10 A75 75 0 0 1 160 85" fill="none" stroke="#f87171" stroke-width="12" stroke-linecap="round" opacity=".85"/>
+      <g class="needle" id="needle"><line x1="85" y1="85" x2="24" y2="85" stroke="#f1f5f9" stroke-width="3" stroke-linecap="round"/><circle cx="85" cy="85" r="6" fill="#f1f5f9"/></g></svg>
+      <div class="ang" id="ang">180°</div></div></div>
+  <div class="panel"><div class="ttl">ลำดับการทำงาน</div>
+    <ul class="steps" id="steps"><li>1 รับคำสั่ง MQTT</li><li>2 เซอร์โวหมุน</li><li>3 ปลดสลัก/ใส่สลัก</li><li>4 ประตูเปิด/ปิด</li></ul></div>
+</div></div>
+<script>
+const STATE="__STATE__",PREV="__PREV__",PENDING=__PENDING__;
+const safe=document.getElementById('safe'),st=document.getElementById('st'),note=document.getElementById('note'),
+  needle=document.getElementById('needle'),ang=document.getElementById('ang'),dial=document.getElementById('dial'),
+  steps=[...document.querySelectorAll('#steps li')];
+let cur=PREV,busy=false,angle=PREV==='UP'?0:180,dialDeg=0;
+const stage=document.getElementById('stage'),stampEl=document.getElementById('stamp'),sndBtn=document.getElementById('snd');
+let sndOn=false,ac=null;
+function beep(f,d,type,vol){if(!sndOn)return;try{ac=ac||new (window.AudioContext||window.webkitAudioContext)();const o=ac.createOscillator(),g=ac.createGain();
+  o.type=type||'sine';o.frequency.value=f;g.gain.value=vol||.05;o.connect(g);g.connect(ac.destination);o.start();g.gain.exponentialRampToValueAtTime(.0001,ac.currentTime+d);o.stop(ac.currentTime+d);}catch(e){}}
+function whirr(){for(let i=0;i<8;i++)setTimeout(()=>beep(280+i*45,.12,'sawtooth',.02),i*130);}
+function clunk(){beep(90,.28,'square',.08);}
+function stamp(ok){stampEl.className='stamp '+(ok?'ok':'lk');stampEl.textContent=ok?'ACCESS GRANTED':'LOCKED';void stampEl.offsetWidth;stampEl.classList.add('show');}
+function shake(){safe.classList.remove('shake');void safe.offsetWidth;safe.classList.add('shake');}
+sndBtn.addEventListener('click',()=>{sndOn=!sndOn;sndBtn.textContent=sndOn?'🔊 เสียง: เปิด':'🔇 เสียง: ปิด';beep(660,.12,'sine',.05);});
+function setStatus(kind,txt){st.className='status '+kind;st.textContent=txt;}
+function setStep(n){steps.forEach((li,i)=>{li.className=i<n?'done':(i===n?'on':'');});}
+function tween(to,ms){const from=angle,t0=performance.now();angle=to;needle.style.transform='rotate('+to+'deg)';
+  const f=now=>{const p=Math.min(1,(now-t0)/ms),e=1-Math.pow(1-p,3);ang.textContent=Math.round(from+(to-from)*e)+'°';if(p<1)requestAnimationFrame(f);};requestAnimationFrame(f);}
+function spin(d){dialDeg+=d;dial.style.transform='rotate('+dialDeg+'deg)';}
+function statics(s){
+  const up=s==='UP';safe.classList.toggle('open',up);safe.classList.toggle('unlocked',up);safe.classList.toggle('light',up);safe.classList.toggle('locked',!up);
+  needle.style.transform='rotate('+(up?0:180)+'deg)';ang.textContent=(up?0:180)+'°';
+  setStatus(up?'st-open':'st-lock',up?'OPEN · เปิดอยู่':'LOCK · ล็อกอยู่');steps.forEach(li=>li.className=PENDING?'':'done');
+}
+function run(target,cb){
+  if(busy)return;busy=true;const opening=target==='UP';
+  safe.classList.add('working');stage.classList.add('scan');beep(880,.1,'sine',.05);setStatus('st-work',opening?'กำลังเปิด…':'กำลังล็อก…');note.textContent='';setStep(0);
+  const T=(ms,f)=>setTimeout(f,ms);
+  if(opening){
+    T(500,()=>{setStep(1);tween(0,1400);spin(720);whirr();});
+    T(1500,()=>{setStep(2);safe.classList.add('unlocked');clunk();});
+    T(2100,()=>{setStep(3);safe.classList.add('open');safe.classList.remove('locked');beep(180,.5,'triangle',.05);});
+    T(2900,()=>{safe.classList.add('light');});
+    T(3500,()=>{safe.classList.remove('working');stage.classList.remove('scan');setStatus('st-open','OPEN · เปิดอยู่');setStep(4);stamp(true);beep(660,.12,'sine',.06);setTimeout(()=>beep(990,.2,'sine',.06),140);cur='UP';busy=false;cb&&cb();});
+  }else{
+    T(400,()=>{setStep(3);safe.classList.remove('light');});
+    T(700,()=>{safe.classList.remove('open');});
+    T(2100,()=>{setStep(2);safe.classList.remove('unlocked');safe.classList.add('locked');clunk();shake();});
+    T(2600,()=>{setStep(1);tween(180,1400);spin(-720);whirr();});
+    T(4100,()=>{safe.classList.remove('working');stage.classList.remove('scan');setStatus('st-lock','LOCK · ล็อกอยู่');setStep(4);stamp(false);beep(220,.3,'square',.06);cur='DOWN';busy=false;cb&&cb();});
+  }
+}
+function waitNote(){if(PENDING){note.textContent='ส่งคำสั่งแล้ว รอ ESP8266 ยืนยันสถานะ…';}}
+statics(PREV);
+if(STATE!==PREV){setTimeout(()=>run(STATE,waitNote),500);}else{waitNote();}
+document.getElementById('demo').addEventListener('click',()=>{if(!busy){run(cur==='UP'?'DOWN':'UP',()=>{note.textContent='(โหมดทดสอบ: ยังไม่ได้สั่งบอร์ดจริง)';});}});
+</script></body></html>
+"""
+    return (tpl.replace("__STATE__", "UP" if state == "UP" else "DOWN")
+               .replace("__PREV__", "UP" if prev == "UP" else "DOWN")
+               .replace("__PENDING__", "true" if pending else "false"))
+
+
+def _alarm_charts_html(spec):
+    """สร้าง HTML กราฟ 4 ช่อง (Bar / Doughnut / Line / Hourly Bar) ด้วย Chart.js ตามแบบแดชบอร์ดตัวอย่าง"""
+    payload = json.dumps(spec, ensure_ascii=False).replace("</", "<\\/")
+    tpl = """
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;font-family:'IBM Plex Sans Thai','Segoe UI',system-ui,sans-serif;}
+  html,body{overflow:hidden;}
+  body{background:transparent;color:#f1f5f9;padding:2px;}
+  .grid{display:grid;grid-template-columns:repeat(2,1fr);gap:16px;}
+  @media (max-width:700px){.grid{grid-template-columns:1fr;}}
+  .card{background:linear-gradient(145deg,rgba(255,255,255,0.08),rgba(21,28,44,0.62));border:1px solid rgba(255,255,255,0.16);
+        border-radius:14px;padding:14px 16px;box-shadow:0 8px 26px rgba(0,10,30,0.35),inset 0 1px 0 rgba(255,255,255,0.18);}
+  .ttl{font-size:0.74rem;color:#cbd5e1;font-weight:600;margin-bottom:6px;}
+  .box{position:relative;height:250px;width:100%;}
+  #err{display:none;color:#fbbf24;font-size:0.85rem;padding:10px;}
+</style></head><body>
+<div id="err">⚠️ โหลด Chart.js ไม่สำเร็จ (ต้องเชื่อมต่ออินเทอร์เน็ตเพื่อแสดงกราฟ)</div>
+<div class="grid">
+  <div class="card"><div class="ttl" id="t1"></div><div class="box"><canvas id="c1"></canvas></div></div>
+  <div class="card"><div class="ttl" id="t2"></div><div class="box"><canvas id="c2"></canvas></div></div>
+  <div class="card"><div class="ttl" id="t3"></div><div class="box"><canvas id="c3"></canvas></div></div>
+  <div class="card"><div class="ttl" id="t4"></div><div class="box"><canvas id="c4"></canvas></div></div>
+</div>
+<script>
+const S = __PAYLOAD__;
+['t1','t2','t3','t4'].forEach((id,i)=>{document.getElementById(id).textContent=S.titles[i];});
+if (typeof Chart === 'undefined') { document.getElementById('err').style.display='block'; }
+else {
+  Chart.defaults.color = '#94a3b8';
+  const grid = {color:'rgba(148,163,184,0.16)'};
+  const opts = (noScale) => ({
+    responsive:true, maintainAspectRatio:false,
+    plugins:{legend:{labels:{color:'#94a3b8',font:{size:11}}}},
+    scales: noScale ? {} : {
+      x:{ticks:{color:'#94a3b8',maxRotation:0,autoSkip:true},grid:grid},
+      y:{beginAtZero:true,ticks:{color:'#94a3b8',precision:0},grid:grid}
+    }
+  });
+  new Chart(document.getElementById('c1'),{type:'bar',
+    data:{labels:S.labels,datasets:[{label:S.l1,data:S.counts,backgroundColor:S.colors,borderRadius:6}]},options:opts(false)});
+  new Chart(document.getElementById('c2'),{type:'doughnut',
+    data:{labels:S.labels,datasets:[{data:S.counts,backgroundColor:S.colors,borderWidth:2,borderColor:'#151c2c'}]},options:opts(true)});
+  new Chart(document.getElementById('c3'),{type:'line',
+    data:{labels:S.dates,datasets:[{label:S.l3,data:S.dateCounts,borderColor:S.trendColor,backgroundColor:S.trendFill,fill:true,tension:0.3}]},options:opts(false)});
+  new Chart(document.getElementById('c4'),{type:'bar',
+    data:{labels:S.hours,datasets:[{label:S.l4,data:S.hourCounts,backgroundColor:S.hourColor,borderRadius:4}]},options:opts(false)});
+}
+function __fit(){try{const h=Math.ceil(document.body.getBoundingClientRect().height)+8;
+  if(window.frameElement){window.frameElement.style.height=h+'px';window.frameElement.setAttribute('height',h);}}catch(e){}}
+window.addEventListener('load',__fit);window.addEventListener('resize',__fit);setTimeout(__fit,250);setTimeout(__fit,1400);
+</script></body></html>
+"""
+    return tpl.replace("__PAYLOAD__", payload)
+
+def render_alarm_dashboard(kind, df):
+    """แดชบอร์ดสถิติ Water Alarm (kind='water') / Fire Alarm (kind='fire'): ตัวกรอง + KPI 3 ใบ + กราฟ 4 ช่อง + ตารางประวัติ"""
+    is_fire = kind == "fire"
+    p = f"{kind}_dash"
+    if df is None or df.empty:
+        st.info("ยังไม่มีประวัติสัญญาณแจ้งเตือนอัคคีภัยในฐานข้อมูล" if is_fire else "ยังไม่มีข้อมูลประวัติระดับน้ำในฐานข้อมูล")
+        return
+
+    d = df.copy()
+    for col in ("datetime", "location", "status"):
+        if col not in d.columns:
+            d[col] = ""
+    d["dt"] = pd.to_datetime(d["datetime"], errors="coerce")
+    d = d.dropna(subset=["dt"]).copy()
+    if d.empty:
+        st.warning("พบข้อมูลแต่รูปแบบวัน-เวลาอ่านไม่ได้ (ต้องเป็น YYYY-MM-DD HH:MM:SS)")
+        return
+    d["year"] = d["dt"].dt.strftime("%Y")
+    d["month"] = d["dt"].dt.strftime("%m")
+    d["date"] = d["dt"].dt.strftime("%Y-%m-%d")
+    d["hour"] = d["dt"].dt.hour
+    d["status"] = d["status"].astype(str).str.upper().str.strip()
+    d["loc_text"] = d["location"].astype(str).str.replace(r"\s*\n\s*", " ", regex=True).str.strip()
+    d["zone"] = d["loc_text"].map(classify_fire_zone) if is_fire else d["location"].map(norm_water_loc)
+    inc_word = "ALERT" if is_fire else "ALARM"
+
+    # ---------- แถบตัวกรอง ----------
+    year_opts = ["ALL"] + sorted(d["year"].unique().tolist(), reverse=True)
+    zone_opts = ["ALL"] + (list(FIRE_ZONE_NAME.keys()) if is_fire else [z for z, _ in WATER_ZONES])
+    zone_name = FIRE_ZONE_NAME if is_fire else WATER_ZONE_NAME
+    status_opts = ["ALL", "ALERT", "CLEAR"] if is_fire else ["ALL", "ALARM", "NORMAL"]
+
+    def _reset_filters():
+        for k in ("year", "month", "zone", "status"):
+            st.session_state[f"{p}_{k}"] = "ALL"
+        st.session_state[f"{p}_search"] = ""
+
+    c1, c2, c3, c4, c5 = st.columns([1, 1.1, 1.3, 1, 0.9])
+    sel_year = c1.selectbox("กรองตามปี (Year)", year_opts, key=f"{p}_year",
+                            format_func=lambda v: "ทุกปี (All Years)" if v == "ALL" else v)
+    sel_month = c2.selectbox("กรองตามเดือน (Month)", TH_MONTH_OPTS, key=f"{p}_month",
+                             format_func=lambda v: TH_MONTH_NAME[v])
+    sel_zone = c3.selectbox("อาคาร/โซน (Zone)" if is_fire else "ตำแหน่ง (Location)", zone_opts, key=f"{p}_zone",
+                            format_func=lambda v: ("ทุกสถานที่ (All Areas)" if is_fire else "ทั้งหมด (All Pumps)") if v == "ALL" else zone_name.get(v, v))
+    sel_status = c4.selectbox("สถานะ (Status)", status_opts, key=f"{p}_status",
+                              format_func=lambda v: "ทุกสถานะ (All Status)" if v == "ALL" else v)
+    c5.markdown("<div style='height:1.85rem'></div>", unsafe_allow_html=True)
+    c5.button("🔄 ล้างการกรอง", key=f"{p}_reset", on_click=_reset_filters, use_container_width=True)
+
+    f = d
+    if sel_year != "ALL":
+        f = f[f["year"] == sel_year]
+    if sel_month != "ALL":
+        f = f[f["month"] == sel_month]
+    if sel_zone != "ALL":
+        f = f[f["zone"] == sel_zone]
+    if sel_status != "ALL":
+        f = f[f["status"].str.contains(sel_status, na=False)]
+    inc = f[f["status"].str.contains(inc_word, na=False)]
+
+    # ---------- สรุปตัวเลข ----------
+    if is_fire:
+        bucket_keys = [k for k, _ in FIRE_BUCKETS]
+        bucket_names = [n for _, n in FIRE_BUCKETS]
+        bucket_series = inc["zone"].where(inc["zone"].isin(["A", "B", "C", "D"]), "OTHER")
+    else:
+        bucket_keys = [k for k, _ in WATER_ZONES]
+        bucket_names = [n for _, n in WATER_ZONES]
+        bucket_series = inc["zone"]
+    counts = [int((bucket_series == k).sum()) for k in bucket_keys]
+
+    if sum(counts) > 0:
+        top_i = max(range(len(counts)), key=lambda i: counts[i])
+        top_txt = f"{bucket_names[top_i]} ({counts[top_i]} ครั้ง)"
+    else:
+        top_txt = "-"
+    if not inc.empty:
+        hc = inc["hour"].value_counts()
+        ph, pn = int(hc.idxmax()), int(hc.max())
+        peak_txt = f"{ph:02d}:00 - {ph:02d}:59 น. ({pn} ครั้ง)"
+    else:
+        peak_txt = "-"
+
+    if is_fire:
+        kpis = [
+            ("จำนวนการเตือนภัย (FIRE INCIDENT COUNT)", str(len(inc)), "#ff334b", "จำนวนครั้งที่ตรวจพบอัคคีภัยตามตัวกรอง"),
+            ("อาคาร/โซนเสี่ยงสูงสุด (MOST TRIGGERED ZONE)", top_txt, "#f59e0b", "พื้นที่ที่ส่งสัญญาณอลามบ่อยที่สุด"),
+            ("ช่วงเวลาเกิดเหตุสูงสุด (PEAK ALARM HOUR)", peak_txt, "#8b5cf6", "ชั่วโมงในรอบวันที่เกิดเหตุบ่อยที่สุด"),
+        ]
+    else:
+        kpis = [
+            ("จำนวนการแจ้งเตือน (FILTERED WATER ALARMS)", str(len(inc)), "#00f2fe", "จำนวนครั้งที่เกิด Alarm ในช่วงที่เลือก"),
+            ("จุดเสี่ยงแจ้งเตือนสูงสุด (MOST FREQUENT)", top_txt, "#f59e0b", "ตำแหน่งที่มีอัตราการเกิด Alarm สูงสุด"),
+            ("ช่วงเวลาเสี่ยงสูง (PEAK ALARM HOUR)", peak_txt, "#8b5cf6", "ชั่วโมงในรอบวันที่เกิด Alarm ถี่ที่สุด"),
+        ]
+    cards = "".join(
+        f'<div class="glass-kpi"><div class="top"><span class="lbl">{esc(lbl)}</span></div>'
+        f'<div class="val" style="color:{col} !important;">{esc(val)}</div><div class="sub">{esc(sub)}</div></div>'
+        for lbl, val, col, sub in kpis
+    )
+    st.markdown(f'<div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(250px,1fr));">{cards}</div>', unsafe_allow_html=True)
+
+    # ---------- กราฟ 4 ช่อง ----------
+    day_counts = inc["date"].value_counts().sort_index()
+    hour_counts = [int((inc["hour"] == h).sum()) for h in range(24)]
+    if is_fire:
+        titles = ["1. สถิติการเกิดเหตุแยกตามอาคาร (FIRE INCIDENTS BY BUILDING)",
+                  "2. สัดส่วน % การแจ้งเตือนแต่ละอาคาร (BUILDING ALARM DISTRIBUTION)",
+                  "3. แนวโน้มการแจ้งเตือนตามวัน (FIRE INCIDENTS TIMELINE)",
+                  "4. ช่วงเวลาการเกิด FIRE ALARM ในรอบวัน (PEAK HOUR ANALYSIS)"]
+        labels3 = ("จำนวนเหตุการณ์เตือนภัย", "จำนวนเหตุการณ์ต่อวัน", "ความถี่ Fire Alarm แต่ละชั่วโมง")
+        trend_c, trend_f, hour_c = "#ff416c", "rgba(255, 65, 108, 0.12)", "#ff4b2b"
+    else:
+        titles = ["1. จำนวนครั้งการแจ้งเตือนแยกตามจุด (WATER ALARM COUNT)",
+                  "2. สัดส่วนเปอร์เซ็นต์การเกิด ALARM (WATER ALARM DISTRIBUTION %)",
+                  "3. แนวโน้มการแจ้งเตือนตามช่วงเวลา (TIMELINE TREND)",
+                  "4. ช่วงเวลาการเกิด ALARM ในรอบวัน (PEAK HOUR 00:00 - 23:00)"]
+        labels3 = ("จำนวนครั้งที่แจ้งเตือน", "จำนวน Alarm ต่อวัน", "ความถี่การเกิด Alarm ในแต่ละชั่วโมง")
+        trend_c, trend_f, hour_c = "#00f2fe", "rgba(0, 242, 254, 0.12)", "#8b5cf6"
+    spec = {
+        "titles": titles, "labels": bucket_names, "counts": counts, "colors": ALARM_BUCKET_COLORS,
+        "l1": labels3[0], "l3": labels3[1], "l4": labels3[2],
+        "dates": day_counts.index.tolist(), "dateCounts": [int(v) for v in day_counts.values],
+        "hours": [f"{h:02d}:00" for h in range(24)], "hourCounts": hour_counts,
+        "trendColor": trend_c, "trendFill": trend_f, "hourColor": hour_c,
+    }
+    chart_html = _alarm_charts_html(spec)  # ข้อมูลในกราฟเป็นตัวเลข/ชื่อมาตรฐานเท่านั้น ไม่ใส่ข้อความดิบจาก MQTT
+    if hasattr(st, "iframe"):
+        st.iframe(chart_html, height=650)  # Streamlit รุ่นใหม่ (components.html ถูกเลิกใช้)
+    else:
+        components.html(chart_html, height=650, scrolling=False)
+
+    # ---------- ตารางประวัติ ----------
+    st.markdown(f"##### {'ประวัติบันทึกสัญญาณแจ้งเตือนอัคคีภัย (Fire Alarm Log History)' if is_fire else 'ประวัติการบันทึกระดับน้ำ (Water Level Incident History)'}")
+    t1, t2 = st.columns([3, 1.2])
+    q = t1.text_input("🔍 ค้นหาในตาราง", key=f"{p}_search", placeholder="พิมพ์วันที่ ตำแหน่ง หรือสถานะ...", label_visibility="collapsed")
+    full_csv = df[[c for c in ("datetime", "location", "status") if c in df.columns]].rename(
+        columns={"datetime": "DateTime", "location": "Location", "status": "Status"}
+    ).to_csv(index=False).encode("utf-8-sig")
+    t2.download_button("📥 โหลด Fire CSV" if is_fire else "📥 โหลด CSV ทั้งหมด", data=full_csv,
+                       file_name="fire_log.csv" if is_fire else "water_log.csv", mime="text/csv",
+                       key=f"{p}_dl", use_container_width=True)
+
+    t = f.sort_values("dt", ascending=False)
+    if is_fire:
+        disp = t["loc_text"]  # Fire: แสดงข้อความตำแหน่งเต็ม (อาคาร/ชั้น/โซน)
+    else:
+        disp = t["zone"].map(lambda z: zone_name.get(z, ""))  # Water: แสดงชื่อปั๊มมาตรฐาน
+        disp = disp.where(disp != "", t["loc_text"])
+    t = t.assign(disp=disp)
+    if q.strip():
+        ql = q.strip().lower()
+        mask = (t["datetime"].astype(str).str.lower().str.contains(ql, regex=False) |
+                t["disp"].str.lower().str.contains(ql, regex=False) |
+                t["status"].str.lower().str.contains(ql, regex=False))
+        t = t[mask]
+    shown = t.head(50)
+    if shown.empty:
+        st.info("ไม่พบประวัติการแจ้งเตือนตามเงื่อนไข")
+    else:
+        view = pd.DataFrame({
+            "วัน-เวลา (Date Time)": shown["datetime"].astype(str).values,
+            "อาคาร / ชั้น / โซน (Location Details)" if is_fire else "ตำแหน่ง (Location)": shown["disp"].values,
+            "สถานะ (Status)": [("🔴 " if inc_word in s_ else "🟢 ") + s_ for s_ in shown["status"]],
+        })
+        st.dataframe(view, hide_index=True, use_container_width=True)
+        st.caption(f"แสดง {len(shown)} จาก {len(t)} รายการล่าสุดตามตัวกรอง (สูงสุด 50 รายการ)")
+
+
+def keyed_container(key, **kwargs):
+    try:
+        return st.container(key=key, **kwargs)
+    except TypeError:
+        return st.container(**kwargs)
+
+def switch_role(new_role):
+    st.session_state.role = new_role
+    st.session_state.original_role = ROLE_ADMIN
+    tk = st.session_state.get("token")
+    if tk:
+        db.sessions.update_one({"token": tk}, {"$set": {"role": new_role}})
+    st.rerun()
+
+# =====================================================================
+#  ADMIN DASHBOARD V2 - COOL OCEAN GLASSMORPHISM UI (NO ORANGE SELECTED BG)
+# =====================================================================
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap');
+
+:root {
+  color-scheme: dark;
+  --bg-main: #08121E;
+  --bg-mesh:
+    radial-gradient(at 15% 10%, rgba(14, 165, 233, 0.20) 0px, transparent 52%),
+    radial-gradient(at 85% 15%, rgba(56, 189, 248, 0.14) 0px, transparent 48%),
+    radial-gradient(at 50% 90%, rgba(20, 184, 166, 0.10) 0px, transparent 55%),
+    linear-gradient(160deg, #07101C 0%, #0C1B2E 55%, #081320 100%);
+  --glass-surface: rgba(16, 30, 48, 0.65);
+  --glass-surface-strong: rgba(13, 24, 40, 0.84);
+  --glass-border: rgba(148, 163, 184, 0.16);
+  --glass-border-active: rgba(56, 189, 248, 0.55);
+  --ink: #F8FAFC;
+  --muted: #94A3B8;
+  --cyan: #38BDF8;
+  --sky: #0EA5E9;
+  --teal: #14B8A6;
+  --ok: #10B981;
+  --warn: #F59E0B;
+  --bad: #EF4444;
+}
+
+.stApp, .stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp p, .stApp label, .stApp li,
+.stApp input, .stApp textarea, .stApp button, .stApp [data-baseweb="tab"], .stApp [data-baseweb="select"] {
+  font-family: 'IBM Plex Sans Thai', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  color: var(--ink) !important;
+}
+
+.stApp {
+  background-color: var(--bg-main) !important;
+  background-image: var(--bg-mesh) !important;
+  background-attachment: fixed !important;
+  color: var(--ink);
+}
+
+header[data-testid="stHeader"] { display: none !important; height: 0 !important; }
+div[data-testid="stToolbar"], div[data-testid="stDecoration"], .stAppToolbar,
+.stAppDeployButton, button[title*="Fork"], a[title*="GitHub"] {
+  display: none !important;
+  visibility: hidden !important;
+  height: 0 !important;
+}
+footer { visibility: hidden !important; display: none !important; }
+#MainMenu { visibility: hidden !important; display: none !important; }
+.stDeployButton { display: none !important; }
+[data-testid="stStatusWidget"] { display: none !important; }
+
+.block-container {
+  padding-top: 0.65rem !important;
+  padding-bottom: 3rem !important;
+  max-width: 1380px !important;
+}
+
+/* --- SIDEBAR: ADMIN DASHBOARD V2 FROSTED SLATE-BLUE --- */
+section[data-testid="stSidebar"] {
+  background: linear-gradient(180deg, rgba(10, 21, 36, 0.92) 0%, rgba(7, 15, 27, 0.96) 100%) !important;
+  border-right: 1px solid var(--glass-border) !important;
+  backdrop-filter: blur(22px) !important;
+}
+
+.brand-box {
+  display: flex; align-items: center; gap: 0.75rem;
+  padding: 0.75rem 0.9rem; margin-bottom: 0.75rem;
+  border-radius: 14px;
+  background: rgba(14, 165, 233, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+.brand-logo {
+  width: 2.35rem; height: 2.35rem; border-radius: 10px;
+  background: linear-gradient(135deg, #0EA5E9, #2563EB);
+  display: flex; align-items: center; justify-content: center;
+  font-weight: 800; font-size: 1.15rem; color: #fff;
+  box-shadow: 0 4px 14px rgba(14, 165, 233, 0.35);
+}
+.brand-title { font-weight: 800; font-size: 0.95rem; letter-spacing: 0.3px; color: #F8FAFC; line-height: 1.15; }
+.brand-sub { font-size: 0.72rem; color: #94A3B8; }
+
+.user-card {
+  display: flex; align-items: center; gap: .75rem; padding: .7rem .85rem;
+  border: 1px solid var(--glass-border); border-radius: 14px;
+  background: rgba(255, 255, 255, 0.03);
+  margin-bottom: 0.75rem;
+}
+.avatar {
+  width: 2.3rem; height: 2.3rem; border-radius: 50%;
+  background: rgba(56, 189, 248, 0.18);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #38BDF8 !important; display: flex; align-items: center; justify-content: center;
+  font-weight: 800; flex: none;
+}
+.u-name { font-weight: 700; font-size: 0.9rem; color: #F8FAFC; }
+.u-role { font-size: 0.74rem; color: var(--muted); }
+
+/* Sidebar Radio Navigation - Clean Translucent Pill (No Orange!) */
+section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label {
+  padding: 0.52rem 0.75rem !important;
+  border-radius: 10px !important;
+  margin-bottom: 0.22rem !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  transition: all 0.16s ease !important;
+}
+section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label:hover {
+  background: rgba(255, 255, 255, 0.04) !important;
+  border-color: rgba(148, 163, 184, 0.14) !important;
+}
+section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label:has(input:checked) {
+  background: rgba(56, 189, 248, 0.13) !important;
+  border: 1px solid rgba(56, 189, 248, 0.42) !important;
+  box-shadow: inset 3px 0 0 #38BDF8 !important;
+}
+
+/* --- TOP BAR / HERO CARD --- */
+.app-hero {
+  background: var(--glass-surface);
+  backdrop-filter: blur(20px);
+  border-radius: 16px;
+  padding: 0.85rem 1.2rem;
+  border: 1px solid var(--glass-border);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap;
+  margin-bottom: 0.85rem;
+}
+.app-hero .t { font-size: 1.18rem; font-weight: 800; color: #FFFFFF; letter-spacing: 0.2px; }
+.app-hero .s { font-size: 0.78rem; color: #94A3B8; margin-top: 0.12rem; }
+.badge-row { display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap; }
+.status-pill-top {
+  padding: 0.25rem 0.7rem; border-radius: 999px; font-size: 0.73rem; font-weight: 600;
+  display: inline-flex; align-items: center; gap: 0.35rem;
+  border: 1px solid var(--glass-border); background: rgba(15, 23, 42, 0.6);
+}
+.status-pill-top.ok { color: #34D399 !important; border-color: rgba(16, 185, 129, 0.38); background: rgba(16, 185, 129, 0.10); }
+.status-pill-top.warn { color: #FBBF24 !important; border-color: rgba(245, 158, 11, 0.38); background: rgba(245, 158, 11, 0.10); }
+.status-pill-top.bad { color: #F87171 !important; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.14); }
+.status-pill-top.info { color: #38BDF8 !important; border-color: rgba(56, 189, 248, 0.38); background: rgba(56, 189, 248, 0.10); }
+
+/* --- GLASSY KPI CARDS (Admin Dashboard V2 Style) --- */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 0.85rem;
+}
+.glass-kpi {
+  background: linear-gradient(145deg, rgba(22, 38, 60, 0.62) 0%, rgba(14, 25, 42, 0.76) 100%);
+  backdrop-filter: blur(18px);
+  border: 1px solid var(--glass-border);
+  border-radius: 16px;
+  padding: 0.95rem 1.05rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: transform 0.18s ease, border-color 0.18s ease;
+}
+.glass-kpi:hover {
+  transform: translateY(-2px);
+  border-color: rgba(56, 189, 248, 0.38);
+}
+.glass-kpi .top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem; }
+.glass-kpi .lbl { font-size: 0.74rem; color: #94A3B8; font-weight: 600; }
+.glass-kpi .ic-badge {
+  width: 1.85rem; height: 1.85rem; border-radius: 9px;
+  background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.24);
+  display: flex; align-items: center; justify-content: center; font-size: 0.9rem;
+}
+.glass-kpi .val { font-size: 1.55rem; font-weight: 800; color: #FFFFFF; line-height: 1.15; }
+.glass-kpi .sub { font-size: 0.73rem; color: #94A3B8; margin-top: 0.28rem; }
+
+/* --- IOT STATUS CARDS --- */
+.iot-card {
+  background: var(--glass-surface);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--glass-border);
+  border-radius: 14px;
+  padding: 0.85rem 1rem;
+  box-shadow: 0 4px 18px rgba(0,0,0,0.2);
+}
+.iot-card .hd { font-size: 0.71rem; color: var(--muted); text-transform: uppercase; font-weight: 700; margin-bottom: 0.4rem; }
+.water-status-card .hd { font-size: 1rem; line-height: 1.35; color: #E2E8F0; text-transform: none; }
+.iot-card .bd { display: flex; justify-content: space-between; align-items: center; }
+.iot-card .nm { font-size: 0.94rem; font-weight: 700; color: #F8FAFC; }
+.pill {
+  padding: 0.2rem 0.65rem; border-radius: 999px; font-size: 0.73rem; font-weight: 700;
+  display: inline-block;
+}
+.pill-normal { background: rgba(16, 185, 129, 0.14); color: #34D399 !important; border: 1px solid rgba(16, 185, 129, 0.45); }
+.pill-alarm {
+  background: rgba(239, 68, 68, 0.20); color: #FCA5A5 !important; border: 1px solid rgba(239, 68, 68, 0.55);
+  animation: pulse-red 1.5s infinite;
+}
+.pill-off { background: rgba(148, 163, 184, 0.12); color: #94A3B8 !important; border: 1px solid rgba(148, 163, 184, 0.3); }
+
+@keyframes pulse-red {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45); }
+  50% { box-shadow: 0 0 0 7px rgba(239, 68, 68, 0); }
+}
+
+/* --- TABS (NO ORANGE BACKGROUND! Clean Frosted Glass Pill + Cyan Indicator) --- */
+.stTabs [data-baseweb="tab-list"] {
+  gap: 0.35rem;
+  background: rgba(11, 22, 36, 0.68);
+  padding: 0.32rem;
+  border-radius: 12px;
+  border: 1px solid var(--glass-border);
+  overflow-x: auto;
+  flex-wrap: nowrap;
+}
+.stTabs [data-baseweb="tab"] {
+  height: auto;
+  padding: 0.45rem 0.95rem;
+  border-radius: 9px;
+  font-weight: 500;
+  color: #94A3B8 !important;
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  white-space: nowrap;
+  transition: all 0.16s ease;
+}
+.stTabs [data-baseweb="tab"]:hover {
+  color: #E2E8F0 !important;
+  background: rgba(255, 255, 255, 0.04) !important;
+}
+.stTabs [aria-selected="true"] {
+  background: transparent !important;
+  color: #FFFFFF !important;
+  border: 1px solid transparent !important;
+  font-weight: 600 !important;
+  box-shadow: none !important;
+}
+.stTabs [data-baseweb="tab-highlight"] {
+  background-color: transparent !important;
+  display: none !important;
+}
+
+/* --- EXPANDERS, FORMS, TABLES & BUTTONS --- */
+[data-testid="stExpander"] {
+  border: 1px solid var(--glass-border) !important;
+  border-radius: 12px !important;
+  background: var(--glass-surface) !important;
+  backdrop-filter: blur(14px) !important;
+  margin-bottom: 0.42rem !important;
+}
+[data-testid="stForm"] {
+  border: 1px solid var(--glass-border) !important;
+  border-radius: 14px !important;
+  background: var(--glass-surface) !important;
+  backdrop-filter: blur(16px) !important;
+  padding: 0.9rem !important;
+}
+[data-testid="stDataFrame"], .stTable {
+  border: 1px solid var(--glass-border) !important;
+  border-radius: 12px !important;
+  overflow-x: auto !important;
+}
+
+.stApp button {
+  border-radius: 10px !important;
+  font-weight: 600 !important;
+  border: 1px solid var(--glass-border) !important;
+  background: rgba(20, 35, 56, 0.72) !important;
+  transition: all 0.16s ease !important;
+}
+.stApp button:hover {
+  border-color: rgba(56, 189, 248, 0.45) !important;
+  background: rgba(28, 48, 76, 0.85) !important;
+}
+.stApp button[kind="primary"], .stApp button[data-testid="stBaseButton-primary"],
+.stApp button[data-testid="stBaseButton-primaryFormSubmit"] {
+  background: linear-gradient(135deg, #0EA5E9 0%, #0284C7 100%) !important;
+  border: 1px solid rgba(125, 211, 252, 0.35) !important;
+  color: #FFFFFF !important;
+  box-shadow: 0 4px 14px rgba(2, 132, 199, 0.32) !important;
+}
+.stApp button[kind="primary"]:hover, .stApp button[data-testid="stBaseButton-primary"]:hover,
+.stApp button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.req-banner {
+  display: flex; align-items: center; gap: .9rem; padding: 0.7rem 1rem; margin-bottom: 0.75rem;
+  border-radius: 12px; border: 1px solid rgba(56, 189, 248, 0.45);
+  background: linear-gradient(90deg, rgba(14, 116, 144, 0.35), rgba(15, 23, 42, 0.75));
+}
+
+/* =================================================================
+   OCEAN GLASSMORPHISM LAYER - ชั้นเสริมความเป็นกระจกใสสีมหาสมุทร
+   ================================================================= */
+:root {
+  --ocean-glass: linear-gradient(145deg, rgba(56, 189, 248, 0.10) 0%, rgba(14, 38, 64, 0.55) 45%, rgba(8, 24, 42, 0.62) 100%);
+  --ocean-edge: rgba(186, 230, 253, 0.22);
+  --ocean-glow: 0 10px 34px rgba(2, 20, 40, 0.45), 0 0 0 1px rgba(125, 211, 252, 0.05);
+  --ocean-shine: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(125, 211, 252, 0.05);
+}
+
+/* พื้นหลังน้ำทะเลลึก + ลูกแสงลอยช้าๆ เหมือนแสงใต้น้ำ */
+.stApp::before {
+  content: ""; position: fixed; inset: -10%; z-index: 0; pointer-events: none;
+  background:
+    radial-gradient(38% 32% at 12% 18%, rgba(34, 211, 238, 0.20), transparent 70%),
+    radial-gradient(34% 30% at 88% 12%, rgba(56, 189, 248, 0.18), transparent 70%),
+    radial-gradient(40% 34% at 70% 88%, rgba(20, 184, 166, 0.16), transparent 70%),
+    radial-gradient(30% 26% at 22% 82%, rgba(59, 130, 246, 0.14), transparent 70%);
+  filter: blur(18px);
+  animation: oceanDrift 28s ease-in-out infinite alternate;
+}
+@keyframes oceanDrift {
+  0%   { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(-2.5%, 2%, 0) scale(1.06); }
+}
+.block-container, section[data-testid="stSidebar"], header[data-testid="stHeader"] { position: relative; z-index: 1; }
+
+/* การ์ดกระจกใส: เบลอแรง + เส้นขอบสว่างด้านบน + เงาลึก */
+.app-hero, .glass-kpi, .iot-card, .user-card, .brand-box,
+[data-testid="stExpander"], [data-testid="stForm"], .req-banner {
+  background: var(--ocean-glass) !important;
+  backdrop-filter: blur(24px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(165%) !important;
+  border: 1px solid var(--ocean-edge) !important;
+  box-shadow: var(--ocean-glow), var(--ocean-shine) !important;
+}
+.app-hero, .glass-kpi { border-radius: 20px !important; position: relative; overflow: hidden; }
+/* เงาสะท้อนผิวกระจกเฉียงมุมบนซ้าย */
+.app-hero::after, .glass-kpi::after {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(120deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0) 38%);
+}
+.glass-kpi:hover {
+  transform: translateY(-3px);
+  border-color: rgba(125, 211, 252, 0.50) !important;
+  box-shadow: 0 14px 38px rgba(2, 20, 40, 0.5), 0 0 22px rgba(56, 189, 248, 0.16), var(--ocean-shine) !important;
+}
+.glass-kpi .ic-badge {
+  background: linear-gradient(145deg, rgba(125, 211, 252, 0.22), rgba(14, 165, 233, 0.08)) !important;
+  border: 1px solid rgba(186, 230, 253, 0.30) !important;
+  backdrop-filter: blur(8px);
+}
+
+/* Sidebar กระจกฝ้า */
+section[data-testid="stSidebar"] {
+  background: linear-gradient(180deg, rgba(12, 32, 54, 0.62) 0%, rgba(6, 16, 30, 0.78) 100%) !important;
+  backdrop-filter: blur(28px) saturate(150%) !important;
+  border-right: 1px solid var(--ocean-edge) !important;
+}
+
+/* แท็บ: แถบกระจกใส */
+.stTabs [data-baseweb="tab-list"] {
+  background: rgba(10, 26, 44, 0.45) !important;
+  backdrop-filter: blur(20px) saturate(150%) !important;
+  border: 1px solid var(--ocean-edge) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--ocean-shine) !important;
+}
+
+/* ปุ่มกระจก + ปุ่มหลักไล่สีน้ำทะเลมีประกาย */
+.stApp button {
+  background: linear-gradient(180deg, rgba(125, 211, 252, 0.12), rgba(14, 38, 64, 0.55)) !important;
+  border: 1px solid var(--ocean-edge) !important;
+  backdrop-filter: blur(12px) !important;
+  box-shadow: var(--ocean-shine) !important;
+}
+.stApp button:hover {
+  border-color: rgba(125, 211, 252, 0.55) !important;
+  box-shadow: 0 0 18px rgba(56, 189, 248, 0.20), var(--ocean-shine) !important;
+}
+.stApp button[kind="primary"], .stApp button[data-testid="stBaseButton-primary"],
+.stApp button[data-testid="stBaseButton-primaryFormSubmit"] {
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.85) 0%, rgba(14, 165, 233, 0.90) 50%, rgba(37, 99, 235, 0.88) 100%) !important;
+  border: 1px solid rgba(186, 230, 253, 0.45) !important;
+  box-shadow: 0 6px 20px rgba(14, 165, 233, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35) !important;
+}
+
+/* ช่องกรอกข้อมูล / Dropdown / ตาราง: กระจกใส */
+.stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"], .stApp [data-baseweb="select"] > div,
+.stApp [data-baseweb="textarea"], .stApp textarea {
+  background: rgba(8, 22, 40, 0.50) !important;
+  border-color: rgba(148, 163, 184, 0.22) !important;
+  border-radius: 12px !important;
+  backdrop-filter: blur(10px) !important;
+}
+.stApp [data-baseweb="input"]:focus-within, .stApp [data-baseweb="select"] > div:focus-within, .stApp textarea:focus {
+  border-color: rgba(125, 211, 252, 0.65) !important;
+  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.14) !important;
+}
+[data-testid="stDataFrame"], .stTable {
+  border: 1px solid var(--ocean-edge) !important;
+  border-radius: 14px !important;
+  background: rgba(8, 22, 40, 0.35) !important;
+  box-shadow: var(--ocean-shine) !important;
+}
+[data-testid="stAlert"] {
+  border-radius: 14px !important;
+  backdrop-filter: blur(16px) saturate(150%) !important;
+  border: 1px solid var(--ocean-edge) !important;
+}
+
+/* =================================================================
+   GLASS PLUS - กระจกใสมากขึ้น: โปร่งแสงกว่าเดิม เห็นฉากหลังทะลุ มีประกายผิว
+   ================================================================= */
+:root {
+  --g-fill: linear-gradient(135deg, rgba(255, 255, 255, 0.13) 0%, rgba(125, 211, 252, 0.06) 38%, rgba(10, 30, 52, 0.26) 100%);
+  --g-edge: rgba(255, 255, 255, 0.24);
+  --g-shadow: 0 14px 44px rgba(0, 12, 32, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.38), inset 1px 0 0 rgba(255, 255, 255, 0.10), inset 0 -1px 0 rgba(125, 211, 252, 0.10), inset 0 0 28px rgba(125, 211, 252, 0.05);
+}
+
+/* ฉากหลังใต้น้ำสว่างขึ้น ให้กระจกมีอะไรให้เบลอ */
+.stApp::before {
+  background:
+    radial-gradient(34% 30% at 10% 14%, rgba(34, 211, 238, 0.34), transparent 70%),
+    radial-gradient(30% 28% at 90% 10%, rgba(56, 189, 248, 0.30), transparent 70%),
+    radial-gradient(38% 32% at 72% 90%, rgba(20, 184, 166, 0.28), transparent 70%),
+    radial-gradient(28% 26% at 18% 84%, rgba(59, 130, 246, 0.26), transparent 70%),
+    radial-gradient(22% 20% at 50% 48%, rgba(103, 232, 249, 0.14), transparent 70%) !important;
+  filter: blur(14px) !important;
+}
+/* ฟองอากาศโปร่งแสงลอยขึ้นช้าๆ */
+.stApp::after {
+  content: ""; position: fixed; inset: 0; z-index: 0; pointer-events: none;
+  background:
+    radial-gradient(circle at 8% 88%, rgba(255,255,255,0.20) 0 1.5px, rgba(186,230,253,0.07) 2px 26px, transparent 27px),
+    radial-gradient(circle at 24% 62%, rgba(255,255,255,0.16) 0 1px, rgba(186,230,253,0.06) 1.5px 16px, transparent 17px),
+    radial-gradient(circle at 78% 74%, rgba(255,255,255,0.18) 0 1.5px, rgba(186,230,253,0.07) 2px 34px, transparent 35px),
+    radial-gradient(circle at 92% 38%, rgba(255,255,255,0.14) 0 1px, rgba(186,230,253,0.05) 1.5px 14px, transparent 15px),
+    radial-gradient(circle at 55% 20%, rgba(255,255,255,0.14) 0 1px, rgba(186,230,253,0.05) 1.5px 20px, transparent 21px);
+  animation: bubbleRise 40s linear infinite alternate;
+}
+@keyframes bubbleRise {
+  0%   { transform: translateY(3%); }
+  100% { transform: translateY(-4%); }
+}
+
+/* การ์ด/กล่องทั้งหมด: กระจกโปร่ง เบลอลึก ขอบสว่างเป็นประกาย */
+.app-hero, .glass-kpi, .iot-card, .user-card, .brand-box,
+[data-testid="stExpander"], [data-testid="stForm"], .req-banner {
+  background: var(--g-fill) !important;
+  backdrop-filter: blur(30px) saturate(190%) brightness(1.06) !important;
+  -webkit-backdrop-filter: blur(30px) saturate(190%) brightness(1.06) !important;
+  border: 1px solid var(--g-edge) !important;
+  border-top-color: rgba(255, 255, 255, 0.40) !important;
+  border-left-color: rgba(255, 255, 255, 0.30) !important;
+  box-shadow: var(--g-shadow) !important;
+}
+.app-hero::after, .glass-kpi::after {
+  background:
+    linear-gradient(115deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.05) 26%, rgba(255, 255, 255, 0) 46%),
+    radial-gradient(120% 60% at 0% 0%, rgba(255, 255, 255, 0.10), transparent 60%) !important;
+}
+.glass-kpi:hover {
+  border-color: rgba(186, 230, 253, 0.65) !important;
+  box-shadow: 0 18px 48px rgba(0, 12, 32, 0.55), 0 0 28px rgba(103, 232, 249, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.45) !important;
+}
+.glass-kpi .ic-badge {
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.26), rgba(56, 189, 248, 0.10)) !important;
+  border: 1px solid rgba(255, 255, 255, 0.34) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.40) !important;
+}
+
+section[data-testid="stSidebar"] {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(10, 30, 52, 0.46) 100%) !important;
+  backdrop-filter: blur(34px) saturate(190%) !important;
+  border-right: 1px solid rgba(255, 255, 255, 0.20) !important;
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.06) !important;
+}
+
+.stTabs [data-baseweb="tab-list"] {
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.10), rgba(10, 30, 52, 0.30)) !important;
+  backdrop-filter: blur(26px) saturate(180%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.22) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 8px 26px rgba(0, 12, 32, 0.35) !important;
+}
+
+.stApp button {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.18), rgba(125, 211, 252, 0.06) 55%, rgba(10, 30, 52, 0.34)) !important;
+  border: 1px solid rgba(255, 255, 255, 0.26) !important;
+  backdrop-filter: blur(16px) saturate(170%) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 4px 14px rgba(0, 12, 32, 0.30) !important;
+}
+.stApp button:hover {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.26), rgba(125, 211, 252, 0.12) 55%, rgba(10, 30, 52, 0.30)) !important;
+  border-color: rgba(186, 230, 253, 0.65) !important;
+}
+.stApp button[kind="primary"], .stApp button[data-testid="stBaseButton-primary"],
+.stApp button[data-testid="stBaseButton-primaryFormSubmit"] {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.34) 0%, rgba(56, 189, 248, 0.62) 40%, rgba(14, 116, 190, 0.74) 100%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.50) !important;
+  box-shadow: 0 8px 24px rgba(14, 165, 233, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.55) !important;
+}
+
+.stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"], .stApp [data-baseweb="select"] > div,
+.stApp [data-baseweb="textarea"], .stApp textarea {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(8, 22, 40, 0.32)) !important;
+  border: 1px solid rgba(255, 255, 255, 0.20) !important;
+  backdrop-filter: blur(14px) saturate(160%) !important;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.18) !important;
+}
+[data-testid="stDataFrame"], .stTable {
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid rgba(255, 255, 255, 0.20) !important;
+  backdrop-filter: blur(20px) saturate(160%) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 8px 26px rgba(0, 12, 32, 0.30) !important;
+}
+[data-testid="stAlert"] {
+  background-image: linear-gradient(135deg, rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.02)) !important;
+  backdrop-filter: blur(22px) saturate(180%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.22) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26) !important;
+}
+
+/* =================================================================
+   INPUT TEXT FIX - แก้ข้อความในช่องกรอก (รวมถึงรหัสผ่านหน้า Login) มองไม่เห็นบนเครื่องที่ใช้ธีมสว่าง
+   ================================================================= */
+.stApp { color-scheme: dark; }
+.stApp input, .stApp textarea,
+.stApp [data-baseweb="input"] input, .stApp [data-baseweb="base-input"] input,
+.stApp [data-baseweb="textarea"] textarea {
+  background: transparent !important;            /* ไม่ให้ธีมสว่างทับพื้นกระจกด้วยสีขาว */
+  color: #F1F5F9 !important;
+  -webkit-text-fill-color: #F1F5F9 !important;   /* บังคับสีตัวอักษร/จุดรหัสผ่านบน iOS/Safari */
+  caret-color: #7DD3FC !important;
+}
+.stApp input::placeholder, .stApp textarea::placeholder {
+  color: #94A3B8 !important;
+  -webkit-text-fill-color: #94A3B8 !important;
+  opacity: 1 !important;
+}
+/* เบราว์เซอร์เติมรหัสอัตโนมัติ (autofill) ปกติจะเปลี่ยนพื้นเป็นสีสว่าง */
+.stApp input:-webkit-autofill, .stApp input:-webkit-autofill:hover, .stApp input:-webkit-autofill:focus {
+  -webkit-text-fill-color: #F1F5F9 !important;
+  caret-color: #7DD3FC !important;
+  -webkit-box-shadow: 0 0 0 1000px rgba(12, 30, 52, 0.96) inset !important;
+  transition: background-color 9999s ease-in-out 0s;
+}
+/* ไอคอนตา (แสดง/ซ่อนรหัส), ปุ่ม +/- ของ number input */
+.stApp [data-baseweb="input"] button, .stApp [data-baseweb="base-input"] button {
+  background: transparent !important; box-shadow: none !important; border: none !important;
+}
+.stApp [data-baseweb="input"] svg, .stApp [data-baseweb="base-input"] svg, .stApp [data-baseweb="select"] svg {
+  fill: #CBD5E1 !important; color: #CBD5E1 !important;
+}
+/* Dropdown (selectbox) ทั้งค่าที่เลือกและรายการที่เด้งขึ้นมา */
+.stApp [data-baseweb="select"] div, .stApp [data-baseweb="select"] span { color: #F1F5F9 !important; }
+[data-baseweb="popover"] [data-baseweb="menu"], [data-baseweb="popover"] ul[role="listbox"] {
+  background: rgba(12, 30, 52, 0.96) !important; color: #F1F5F9 !important;
+}
+[data-baseweb="popover"] li, [data-baseweb="popover"] li * { color: #F1F5F9 !important; }
+[data-baseweb="popover"] li:hover, [data-baseweb="popover"] li[aria-selected="true"] { background: rgba(56, 189, 248, 0.18) !important; }
+/* ป้ายชื่อช่องกรอก */
+.stApp label, .stApp [data-testid="stWidgetLabel"] p { color: #E2E8F0 !important; }
+
+/* =================================================================
+   MOTION LAYER - อนิเมชั่นเบาๆ ทั้งแอป (CSS ล้วน ไม่รีเฟรชอัตโนมัติ)
+   1 ไล่ขึ้นทีละใบ  2 ตัวเลขนับขึ้น  3 ยกตัว+แสงกวาด  4 จุดสถานะกะพริบ  5 เด้งเมื่อค่าเปลี่ยน  6 แสงใต้น้ำลอย
+   * Streamlit วาด HTML ใหม่เมื่อข้อความเปลี่ยน อนิเมชั่นจึงเล่นซ้ำเองเมื่อค่าเปลี่ยน
+   ================================================================= */
+@property --num { syntax: "<integer>"; initial-value: 0; inherits: false; }
+.cnt { --num: 0; animation: cntUp 1.1s cubic-bezier(.2,.8,.2,1) forwards; counter-reset: cn var(--num); }
+.cnt::after { content: counter(cn); }
+@keyframes cntUp { from { --num: 0; } to { --num: var(--n); } }
+
+@keyframes riseIn { from { opacity: 0; transform: translateY(16px) scale(.97); } to { opacity: 1; transform: none; } }
+.app-hero, .glass-kpi, .iot-card, .req-banner, [data-testid="stExpander"], [data-testid="stAlert"], [data-testid="stDataFrame"] {
+  animation: riseIn .6s cubic-bezier(.2,.8,.2,1) backwards;
+}
+.kpi-grid > .glass-kpi:nth-child(1), [data-testid="stColumn"]:nth-child(1) .iot-card { animation-delay: .05s; }
+.kpi-grid > .glass-kpi:nth-child(2), [data-testid="stColumn"]:nth-child(2) .iot-card { animation-delay: .14s; }
+.kpi-grid > .glass-kpi:nth-child(3), [data-testid="stColumn"]:nth-child(3) .iot-card { animation-delay: .23s; }
+.kpi-grid > .glass-kpi:nth-child(4), [data-testid="stColumn"]:nth-child(4) .iot-card { animation-delay: .32s; }
+.kpi-grid > .glass-kpi:nth-child(5), [data-testid="stColumn"]:nth-child(5) .iot-card { animation-delay: .41s; }
+.kpi-grid > .glass-kpi:nth-child(6) { animation-delay: .50s; }
+
+/* ยกตัว + แสงเฉียงกวาดผ่านผิวกระจกเมื่อชี้เมาส์ */
+.glass-kpi, .iot-card { position: relative; overflow: hidden; transition: transform .25s ease, border-color .25s ease, box-shadow .25s ease; }
+.glass-kpi:hover, .iot-card:hover { transform: translateY(-4px); }
+.glass-kpi::before, .iot-card::before {
+  content: ""; position: absolute; top: 0; left: -60%; width: 40%; height: 100%; pointer-events: none; z-index: 2;
+  background: linear-gradient(105deg, transparent, rgba(255,255,255,.20), transparent); transform: skewX(-18deg);
+}
+.glass-kpi:hover::before, .iot-card:hover::before { animation: sheen .9s ease; }
+@keyframes sheen { to { left: 130%; } }
+
+/* ตัวเลขหลักเด้งเข้ามา (เล่นซ้ำเมื่อค่าเปลี่ยน) */
+.glass-kpi .val { animation: valPop .7s cubic-bezier(.2,1.4,.4,1) backwards; animation-delay: .12s; display: block; }
+@keyframes valPop { 0% { transform: scale(1.14); filter: brightness(1.5); } 100% { transform: none; filter: none; } }
+
+/* จุดสถานะกะพริบ: ปกติ = เขียววงแหวนขยาย, ALARM = แดงเรืองกะพริบ */
+.pill-normal::before, .status-pill-top.ok::before, .status-pill-top.info::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: 1px;
+  background: currentColor; animation: dotRing 1.8s ease-out infinite;
+}
+.status-pill-top.bad, .status-pill-top.warn { animation: pulse-red 1.5s infinite; }
+@keyframes dotRing { 0% { box-shadow: 0 0 0 0 currentColor; } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+
+/* แท็บ: เนื้อหาเฟดเข้า */
+.stTabs [role="tabpanel"] { animation: riseIn .45s ease backwards; }
+
+/* คนที่ตั้งค่าลดการเคลื่อนไหว / เครื่องช้า: ปิดอนิเมชั่น และแสดงตัวเลขจริงทันที */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .cnt { --num: var(--n); }
+}
+
+/* =================================================================
+   IOT CARD OVERFLOW FIX - ชื่อ/ป้ายสถานะไม่ล้นการ์ด: ตัดบรรทัดอัตโนมัติ ป้ายสถานะลงบรรทัดใหม่เมื่อที่ไม่พอ
+   ================================================================= */
+.iot-card { min-height: 6rem; display: flex; flex-direction: column; justify-content: space-between; min-width: 0; }
+.iot-card .hd { overflow-wrap: anywhere; }
+.iot-card .bd { flex-wrap: wrap; gap: 0.35rem 0.6rem; align-items: center; justify-content: space-between; min-width: 0; }
+.iot-card .nm { flex: 1 1 6rem; min-width: 0; line-height: 1.3; overflow-wrap: anywhere; word-break: break-word; }
+.iot-card .pill { flex: none; white-space: nowrap; max-width: 100%; }
+
+@media (max-width:768px){
+  .block-container { padding-left: .4rem !important; padding-right: .4rem !important; }
+  .kpi-grid { grid-template-columns: repeat(2, 1fr); gap: 0.45rem; }
+  .glass-kpi .val { font-size: 1.25rem; }
+}
+</style>
+""", unsafe_allow_html=True)
+
+# =====================================================================
+#  LOGIN STATE & SESSION RESTORATION
+# =====================================================================
+# --- Password hashing for technician accounts (stdlib PBKDF2-HMAC-SHA256) ---
+PASSWORD_HASH_ROUNDS = 600000
+
+def hash_user_password(password):
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), PASSWORD_HASH_ROUNDS).hex()
+    return f"pbkdf2${PASSWORD_HASH_ROUNDS}${salt}${digest}"
+
+def verify_user_password(password, stored):
+    """คืน (ถูกต้องไหม, ควรอัปเกรดแฮชไหม)
+    - ค่าแฮชเก็บจำนวนรอบไว้ในตัวเอง (pbkdf2$รอบ$salt$digest) รหัสเก่าที่รอบน้อยกว่าปัจจุบันจึงยังตรวจผ่าน
+      และจะถูกอัปเกรดเป็น 600,000 รอบอัตโนมัติหลังล็อกอินสำเร็จ
+    - ไม่รับรหัสแบบ plaintext อีกต่อไป (ถูกแปลงเป็นแฮชทั้งหมดโดย migrate_plaintext_tech_passwords)"""
+    stored = str(stored or "")
+    if not stored.startswith("pbkdf2$"):
+        return False, False
+    try:
+        _, rounds, salt, expected = stored.split("$", 3)
+        rounds_i = int(rounds)
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), rounds_i).hex()
+        return secrets.compare_digest(actual, expected), rounds_i < PASSWORD_HASH_ROUNDS
+    except (ValueError, TypeError):
+        return False, False
+
+def safe_equals(a, b):
+    """เทียบข้อความแบบเวลาคงที่ (รองรับอักษรไทย/ไม่ใช่ ASCII)"""
+    return secrets.compare_digest(str(a or "").encode("utf-8"), str(b or "").encode("utf-8"))
+
+@st.cache_resource(show_spinner=False)
+def migrate_plaintext_tech_passwords():
+    """แปลงรหัสผ่านช่างที่ยังเป็น plaintext ทั้งหมดเป็น PBKDF2 ครั้งเดียวตอนแอปเริ่มทำงาน (รันซ้ำได้ปลอดภัย)"""
+    converted = 0
+    try:
+        for doc in db.tech_users.find({"password": {"$not": re.compile(r"^pbkdf2\$")}}, {"_id": 1, "username": 1, "password": 1}):
+            pw = doc.get("password")
+            if not isinstance(pw, str) or pw == "":
+                continue  # ไม่มีรหัสผ่านให้แปลง
+            res = db.tech_users.update_one({"_id": doc["_id"], "password": pw}, {"$set": {"password": hash_user_password(pw)}})
+            converted += res.modified_count
+        if converted:
+            log_audit("TECH_PASSWORD_MIGRATION", "tech_users", detail=f"hashed {converted} plaintext passwords")
+            get_tech_users_df.clear()
+    except Exception:
+        pass  # ถ้าฐานข้อมูลยังไม่พร้อม จะลองใหม่ตอนเริ่มแอปรอบหน้า (cache ไม่ถูกบันทึกเมื่อเกิดข้อผิดพลาดก่อน return)
+    return converted
+
+migrate_plaintext_tech_passwords()
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.role = None
     st.session_state.username = ""
+    st.session_state.original_role = None
+    st.session_state.token = None
 
-qp = st.query_params
-if not st.session_state.logged_in and "logged_in" in qp and qp["logged_in"] == "true":
+if "uploader_version" not in st.session_state:
+    st.session_state.uploader_version = 0
+
+LS_KEY = "inv_token"
+local_store = LocalStorage() if LocalStorage is not None else None
+cookie_manager = None
+saved_cookie_token = None
+if stx is not None:
     try:
-        login_time = float(qp.get("login_time", 0))
-        if datetime.now().timestamp() - login_time < 24 * 3600:
+        cookie_manager = stx.CookieManager(key="login_cookie_manager")
+        saved_cookie_token = cookie_manager.get(cookie=LS_KEY)
+    except Exception:
+        cookie_manager = None
+saved_token = None
+if local_store is not None:
+    try:
+        saved_token = local_store.getItem(LS_KEY)
+    except Exception:
+        saved_token = None
+
+if not st.session_state.logged_in:
+    cand_token = st.query_params.get("token") or saved_cookie_token or saved_token
+    if cand_token:
+        sess = db.sessions.find_one({"token": cand_token})
+        if sess and sess.get("role") and sess.get("role") not in ["None", "null", ""]:
+            db.sessions.update_one({"token": cand_token}, {"$set": {"created": datetime.now(timezone.utc)}})
             st.session_state.logged_in = True
-            st.session_state.role = qp.get("role", "")
-            st.session_state.username = qp.get("username", "")
+            st.session_state.role = sess["role"]
+            st.session_state.username = sess["username"]
+            st.session_state.original_role = sess.get("original_role")
+            st.session_state.token = sess["token"]
+            st.query_params["token"] = sess["token"]
+            if cookie_manager is not None and saved_cookie_token != sess["token"]:
+                try:
+                    cookie_manager.set(cookie=LS_KEY, val=sess["token"], expires_at=datetime.now() + timedelta(days=3650))
+                except Exception:
+                    pass
         else:
             st.query_params.clear()
-    except:
-        st.query_params.clear()
+            if saved_token and local_store is not None:
+                try:
+                    local_store.deleteItem(LS_KEY, key="ls_del_token")
+                except Exception:
+                    pass
 
-# --- LOGIN UI ---
-if not st.session_state.logged_in:
-    st.title("🔑 เข้าสู่ระบบจัดการอุปกรณ์")
-    col_login, _ = st.columns([1, 2])
+_flash = st.session_state.pop("_flash", None)
+if _flash:
+    st.toast(_flash[0], icon=_flash[1])
+
+if st.session_state.get("token") and saved_token != st.session_state.token and local_store is not None:
+    try:
+        local_store.setItem(LS_KEY, st.session_state.token, key="ls_set_token")
+    except Exception:
+        pass
+
+# =====================================================================
+#  LOGIN SCREEN (IF NOT LOGGED IN)
+# =====================================================================
+if not st.session_state.logged_in or not st.session_state.role or st.session_state.role == "None":
+    _, col_login, _ = st.columns([1, 1.45, 1])
     with col_login:
-        username = st.text_input("ชื่อผู้ใช้งาน (Username)")
-        password = st.text_input("รหัสผ่าน (Password)", type="password")
-        
-        tech_df = run_query("SELECT * FROM tech_users")
-        
-        if st.button("เข้าสู่ระบบ", type="primary"):
-            role_val = ""
-            user_val = ""
-            if username == "Natthapongk" and password == "0891148075":
-                role_val = "แอดมิน"
-                user_val = "Natthapongk"
+        st.markdown("""
+        <div class="app-hero" style="margin-top:2rem;">
+          <div>
+            <div class="t">🛠️ ระบบจัดการอุปกรณ์ช่าง & สระว่ายน้ำ</div>
+            <div class="s">เข้าสู่ระบบเพื่อตรวจเช็ค ยืม-คืน และบริหารจัดการระบบ</div>
+          </div>
+        </div>
+        """, unsafe_allow_html=True)
+        try:
+            _admin_cfg_ok = bool(st.secrets["admin"]["username"] and st.secrets["admin"]["password"])
+        except Exception:
+            _admin_cfg_ok = False
+        if not _admin_cfg_ok:
+            st.warning("ยังไม่ได้ตั้งค่า [admin] username/password ใน Secrets ล็อกอินแอดมินจึงใช้งานไม่ได้ (ช่างล็อกอินได้ตามปกติ)")
+        with st.form("login_form"):
+            username = st.text_input("ชื่อผู้ใช้งาน (Username)")
+            password = st.text_input("รหัสผ่าน (Password)", type="password")
+            submitted = st.form_submit_button("เข้าสู่ระบบ", type="primary", use_container_width=True)
+
+        tech_df = get_tech_users_df()
+        if submitted:
+            role_val, user_val = "", ""
+            try:
+                admin_user = str(st.secrets["admin"]["username"])
+                admin_pass = str(st.secrets["admin"]["password"])
+            except Exception:
+                admin_user, admin_pass = "", ""  # ไม่ได้ตั้งค่า -> ปิดการล็อกอินแอดมิน (ไม่มีรหัสเริ่มต้น)
+
+            if admin_user and admin_pass and safe_equals(username, admin_user) and safe_equals(password, admin_pass):
+                role_val, user_val = ROLE_ADMIN, admin_user
             else:
-                matched_tech = tech_df[(tech_df['username'] == username) & (tech_df['password'] == password)]
+                matched_tech = tech_df[tech_df['username'] == username] if not tech_df.empty else pd.DataFrame()
                 if not matched_tech.empty:
-                    role_val = "ช่างทั่วไป"
-                    user_val = username
-            
+                    saved_password = matched_tech.iloc[0].get('password', '')
+                    password_ok, needs_upgrade = verify_user_password(password, saved_password)
+                    if password_ok:
+                        role_val, user_val = ROLE_TECH, username
+                        if needs_upgrade:
+                            upgraded_hash = hash_user_password(password)
+                            db.tech_users.update_one({"username": username}, {"$set": {"password": upgraded_hash}})
+                            get_tech_users_df.clear()
+
             if role_val:
+                orig_role = role_val if role_val == ROLE_ADMIN else None
+                token = secrets.token_urlsafe(24)
+                db.sessions.insert_one({
+                    "token": token, "username": user_val, "role": role_val,
+                    "original_role": orig_role, "created": datetime.now(timezone.utc)
+                })
                 st.session_state.logged_in = True
                 st.session_state.role = role_val
                 st.session_state.username = user_val
-                st.query_params["logged_in"] = "true"
-                st.query_params["role"] = role_val
-                st.query_params["username"] = user_val
-                st.query_params["login_time"] = str(datetime.now().timestamp())
+                st.session_state.original_role = orig_role
+                st.session_state.token = token
+                st.query_params["token"] = token
+                if cookie_manager is not None:
+                    try:
+                        cookie_manager.set(cookie=LS_KEY, val=token, expires_at=datetime.now() + timedelta(days=3650))
+                    except Exception:
+                        pass
+                if local_store is not None:
+                    try:
+                        local_store.setItem(LS_KEY, token, key="ls_set_token")
+                    except Exception:
+                        pass
+                st.success("เข้าสู่ระบบสำเร็จ!")
                 st.rerun()
             else:
                 st.error("ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง")
     st.stop()
 
-# --- MAIN APP LOGGED IN ---
-st.sidebar.title(f"👤 {st.session_state.username}")
-st.sidebar.write(f"สิทธิ์การใช้งาน: **{st.session_state.role}**")
-st.sidebar.markdown("---")
-if st.sidebar.button("🚪 ออกจากระบบ (Logout)", type="primary"):
-    st.session_state.logged_in = False
-    st.session_state.role = None
-    st.session_state.username = ""
-    st.query_params.clear()
-    st.rerun()
+# =====================================================================
+#  SHARED DATA FETCH (INVENTORY + BORROWS + ALERTS)
+# =====================================================================
+low_stock_limit = int(get_settings_val('low_stock_threshold', '1'))
+items_df = get_items_df()
+item_name_map = dict(zip(items_df['id'], items_df['name'])) if not items_df.empty else {}
 
-st.title("🛠️ ระบบบริหารจัดการและเช็คสถานะอุปกรณ์")
-st.markdown("---")
+active_borrows = get_active_borrows()
+borrowed_item_map = {}
+borrower_details_map = {}
+for t in active_borrows:
+    it_id = t["item_id"]
+    q_borrowed = t.get("quantity", 1)
+    b_name = t.get("borrower_name", "ไม่ระบุ")
+    borrowed_item_map[it_id] = borrowed_item_map.get(it_id, 0) + q_borrowed
+    borrower_details_map.setdefault(it_id, []).append(f"{b_name} ({q_borrowed} ชิ้น)")
 
-# --- ALERT SYSTEM ---
-setting_df = run_query("SELECT value FROM settings WHERE key='low_stock_threshold'")
-low_stock_limit = int(setting_df.iloc[0]['value']) if not setting_df.empty else 1
+is_tech_view = st.session_state.role in TECH_ROLES
+abn_statuses = ['ชำรุด', 'อุปกรณ์หมด'] if is_tech_view else ['ชำรุด', 'สูญหาย', 'อุปกรณ์หมด']
+abn_label = "ชำรุด / กำลังใช้งาน / หมด"
+abn_title = "อุปกรณ์ชำรุด/กำลังใช้งาน/หมด"
 
-st.subheader("🚨 การแจ้งเตือนระบบ")
-items_df = run_query("SELECT * FROM items")
-
-abnormal_items = items_df[items_df['status'].isin(['ชำรุด', 'สูญหาย', 'ยืม', 'อุปกรณ์หมด'])]
-
-low_stock_list = []
-for _, row in items_df.iterrows():
-    if row['subcategory'] == 'เครื่องมือช่าง':
-        continue
-    threshold = 0 if row.get('alert_zero', 0) == 1 else low_stock_limit
-    if row['quantity'] <= threshold:
-        low_stock_list.append(row)
-low_stock_items = pd.DataFrame(low_stock_list)
-
-col_a1, col_a2 = st.columns(2)
-with col_a1:
-    if not abnormal_items.empty:
-        alert_text = [f"{row['name']} ({row['status']})" for _, row in abnormal_items.iterrows()]
-        st.error(f"❌ **มีอุปกรณ์ผิดปกติ/หมด/ถูกยืม ({len(abnormal_items)} รายการ):** " + ", ".join(alert_text))
+if not items_df.empty:
+    abnormal_items = items_df[
+        items_df['status'].isin(abn_statuses) |
+        items_df['status'].str.startswith('กำลังใช้งาน', na=False) |
+        items_df['status'].str.contains('กำลังใช้งาน', na=False)
+    ]
+    if "alert_threshold" in items_df.columns:
+        item_thresholds = pd.to_numeric(items_df["alert_threshold"], errors="coerce").fillna(low_stock_limit)
     else:
-        st.success("✅ อุปกรณ์ทุกชิ้นอยู่ในสภาพปกติ")
-with col_a2:
-    if not low_stock_items.empty:
-        st.warning(f"⚠️ **มีอุปกรณ์ทั่วไปเหลือน้อยกว่าเกณฑ์กำหนด ({len(low_stock_items)} รายการ):** " + ", ".join(low_stock_items['name'].tolist()))
-    else:
-        st.success(f"✅ อุปกรณ์ทั่วไปทุกชิ้นมีจำนวนเพียงพอ")
-st.markdown("---")
+        item_thresholds = pd.Series(low_stock_limit, index=items_df.index, dtype="float64")
+    thr = item_thresholds.where(items_df['alert_zero'] != 1, 0)
+    low_stock_items = items_df[(items_df['subcategory'] != 'เครื่องมือช่าง') & (items_df['quantity'] <= thr)]
+else:
+    abnormal_items = pd.DataFrame()
+    low_stock_items = pd.DataFrame()
 
-# --- SHARED BORROW / RETURN COMPONENT ---
+borrowed_cnt = len(active_borrows)
+abn_cnt, low_cnt = len(abnormal_items), len(low_stock_items)
+pending_reqs_all = get_pending_reqs()
+pending_req_alert_hours = max(1, int(get_settings_val("pending_req_alert_hours", "24")))
+
+def request_age_hours(request):
+    try:
+        requested_at = datetime.strptime(request.get("request_date", ""), "%Y-%m-%d %H:%M").replace(tzinfo=TZ_TH)
+        return (get_now_th() - requested_at).total_seconds() / 3600
+    except (TypeError, ValueError):
+        return None
+
+overdue_reqs = [r for r in pending_reqs_all if (request_age_hours(r) or 0) >= pending_req_alert_hours]
+
+# =====================================================================
+#  SHARED BORROW / RETURN COMPONENT
+# =====================================================================
+def render_sections(sections, key, lite):
+    """sections = [(ชื่อเมนู, ฟังก์ชันแสดงหน้า)]
+    lite=True  : แสดงเฉพาะหน้าที่เลือก (รันเฉพาะหน้านั้น) และมีปุ่มไปหน้าอื่นเท่านั้น (ซ่อนปุ่มของหน้าที่เปิดอยู่)
+    lite=False : แท็บแบบเดิม แสดงครบทุกแท็บ"""
+    labels = [lbl for lbl, _ in sections]
+    if not lite:
+        for tab, (_, fn) in zip(st.tabs(labels), sections):
+            with tab:
+                fn()
+        return
+    cur = st.session_state.get(key, labels[0])
+    if cur not in labels:
+        cur = labels[0]
+    others = [lbl for lbl in labels if lbl != cur]
+    cols = st.columns(len(others) + 1)  # คอลัมน์ท้ายเป็นที่ว่าง ไม่ให้ปุ่มกว้างเกินไป
+    for col, lbl in zip(cols, others):
+        if col.button(lbl, key=f"{key}__go_{lbl}", use_container_width=True):
+            st.session_state[key] = lbl
+            st.rerun()
+    dict(sections)[cur]()
+
 def render_borrow_return_system():
     st.subheader("🔄 ระบบยืม-คืน เครื่องมือและอุปกรณ์")
-    sub_borrow, sub_return, sub_history = st.tabs(["📝 ทำรายการยืม", "🔙 ทำรายการคืน", "📜 ประวัติยืม-คืน"])
-    
-    with sub_borrow:
-        available_items = items_df[items_df['quantity'] > 0]
+
+    def _br_borrow_section():
+        available_items = items_df[items_df['quantity'] > 0] if not items_df.empty else pd.DataFrame()
         if not available_items.empty:
+            if "borrow_request_id" not in st.session_state:
+                st.session_state.borrow_request_id = secrets.token_urlsafe(18)
             with st.form("borrow_form_shared", clear_on_submit=True):
-                item_dict = {f"#{row['id']} {row['name']} (คงเหลือ: {row['quantity']} ชิ้น) [{row['category']}]": row['id'] for _, row in available_items.iterrows()}
+                item_dict = {f"{row['name']} (คงเหลือ: {row['quantity']} ชิ้น)": row['id']
+                             for _, row in available_items.iterrows()}
                 sel_item_label = st.selectbox("เลือกเครื่องมือ/อุปกรณ์ที่ต้องการยืม *", list(item_dict.keys()))
-                
-                selected_id = item_dict[sel_item_label]
-                item_info = items_df[items_df['id'] == selected_id].iloc[0]
-                max_q = int(item_info['quantity'])
-                
-                borrow_qty = st.number_input("จำนวนที่ต้องการยืม *", min_value=1, max_value=max_q, value=1)
+                borrow_qty = st.number_input("จำนวนที่ต้องการยืม *", min_value=1,
+                                             max_value=int(available_items['quantity'].max()), value=1)
                 borrower_name = st.text_input("ชื่อผู้ยืม * (ระบุชื่อ-นามสกุล / แผนก)")
                 borrow_img_file = st.file_uploader("ถ่ายภาพ/แนบรูปถ่ายผู้ยืมหรือหลักฐานการยืม (ถ้ามี)", type=["jpg", "jpeg", "png"])
-                
-                st.info(f"📌 ผู้ทำรายการ/ผู้ให้ยืม: **{st.session_state.username}** (บันทึกอัตโนมัติ)")
-                
-                if st.form_submit_button("ยืนยันการยืมอุปกรณ์"):
-                    if borrower_name.strip():
-                        b_img_b64 = None
-                        if borrow_img_file is not None:
-                            b_img_bytes = borrow_img_file.read()
-                            b_img_b64 = base64.b64encode(b_img_bytes).decode("utf-8")
-                        now_time = datetime.now().strftime("%Y-%m-%d %H:%M")
-                        
-                        run_query("INSERT INTO transactions (item_id, borrower_name, borrow_date, status, borrower_image, quantity, giver_name) VALUES (?,?,?,?,?,?,?)",
-                                  (selected_id, borrower_name, now_time, "กำลังยืม", b_img_b64, borrow_qty, st.session_state.username), is_select=False)
-                        
-                        new_qty = max_q - borrow_qty
-                        new_status = 'ยืม' if new_qty == 0 else item_info['status']
-                        
-                        run_query("UPDATE items SET quantity = ?, status = ? WHERE id = ?", (new_qty, new_status, selected_id), is_select=False)
-                        
-                        st.success(f"บันทึกการยืม {item_info['name']} จำนวน {borrow_qty} ชิ้น เรียบร้อยแล้ว")
-                        st.rerun()
-                    else:
+                st.info(f"📌 ผู้ทำรายการ/ผู้ให้ยืม: **{get_display_name(st.session_state.username)}** (บันทึกอัตโนมัติ)")
+
+                if st.form_submit_button("ยืนยันการยืมอุปกรณ์", type="primary"):
+                    selected_id = item_dict[sel_item_label]
+                    cur = db.items.find_one({"id": selected_id}, {"_id": 0, "quantity": 1, "status": 1, "name": 1})
+                    if not borrower_name.strip():
                         st.error("❌ กรุณากรอกชื่อผู้ยืมให้เรียบร้อย")
+                    elif not cur or int(cur["quantity"]) < borrow_qty:
+                        st.error(f"❌ จำนวนคงเหลือไม่พอ (คงเหลือ {cur['quantity'] if cur else 0} ชิ้น)")
+                    else:
+                        b_img_b64 = compress_image_to_base64(borrow_img_file)
+                        tx_id = get_next_sequence("transactions_id")
+                        try:
+                            with db.client.start_session() as mongo_session:
+                                with mongo_session.start_transaction():
+                                    stock_update = db.items.update_one(
+                                        {"id": selected_id, "quantity": {"$gte": int(borrow_qty)}},
+                                        {"$inc": {"quantity": -int(borrow_qty)}},
+                                        session=mongo_session,
+                                    )
+                                    if not stock_update.modified_count:
+                                        raise ValueError("สต็อกถูกเปลี่ยนโดยผู้ใช้อื่น กรุณาตรวจสอบจำนวนแล้วลองใหม่")
+                                    new_qty = int(cur["quantity"]) - int(borrow_qty)
+                                    if new_qty == 0:
+                                        db.items.update_one({"id": selected_id}, {"$set": {"status": "ยืม"}}, session=mongo_session)
+                                    db.transactions.insert_one({
+                                        "id": tx_id, "item_id": selected_id, "borrower_name": borrower_name,
+                                        "borrow_date": get_now_str("%Y-%m-%d %H:%M"), "return_date": None,
+                                        "status": "กำลังยืม", "borrower_image": b_img_b64, "quantity": int(borrow_qty),
+                                        "giver_name": st.session_state.username, "receiver_name": None, "return_image": None,
+                                        "borrow_request_id": st.session_state.borrow_request_id
+                                    }, session=mongo_session)
+                            refresh_items()
+                            clear_tx_cache()
+                            st.session_state.borrow_request_id = secrets.token_urlsafe(18)
+                            done(f"บันทึกการยืม {cur['name']} จำนวน {borrow_qty} ชิ้น เรียบร้อยแล้ว")
+                        except ValueError as e:
+                            st.warning(str(e))
+                        except Exception as e:
+                            st.error(f"บันทึกการยืมไม่สำเร็จ ระบบยกเลิกรายการแล้ว: {e}")
         else:
             st.info("ไม่มีอุปกรณ์ที่มีจำนวนคงเหลือให้ยืมในขณะนี้")
-            
-    with sub_return:
+
+    def _br_return_section():
         st.markdown("#### รายการที่กำลังถูกยืมอยู่")
-        active_tx = run_query("""
-            SELECT t.id as tx_id, t.item_id, i.name as item_name, t.borrower_name, t.borrow_date, t.borrower_image, t.quantity, i.quantity as current_q, t.giver_name
-            FROM transactions t JOIN items i ON t.item_id = i.id 
-            WHERE t.status = 'กำลังยืม' ORDER BY t.id DESC
-        """)
-        
-        if not active_tx.empty:
-            for _, row in active_tx.iterrows():
-                giver_str = f" | ผู้ให้ยืม: {row['giver_name']}" if pd.notnull(row['giver_name']) and row['giver_name'] else ""
-                with st.expander(f"📦 อุปกรณ์: {row['item_name']} (จำนวนยืม: {row['quantity']} ชิ้น) | ผู้ยืม: {row['borrower_name']}{giver_str}"):
+        active_txs = get_active_borrows()
+        if active_txs:
+            for t in active_txs:
+                item_name = item_name_map.get(t["item_id"], "Unknown")
+                giver_str = f" | ผู้ให้ยืม: {get_display_name(t.get('giver_name'))}" if t.get('giver_name') else ""
+                with st.expander(f"📦 อุปกรณ์: {item_name} (จำนวนยืม: {t.get('quantity', 1)} ชิ้น) | ผู้ยืม: {t.get('borrower_name')}{giver_str}"):
                     col_r1, col_r2 = st.columns([1, 2])
                     with col_r1:
-                        p_img = get_pil_image_from_base64(row['borrower_image'])
+                        p_img = get_tx_image(t['id'])
                         if p_img:
-                            st.image(p_img, caption=f"ผู้ยืม: {row['borrower_name']}", width=200)
+                            st.image(p_img, caption=f"ผู้ยืม: {t.get('borrower_name')}", width=200)
                         else:
                             st.write("*(ไม่มีรูปถ่าย)*")
                     with col_r2:
-                        st.write(f"**ชื่ออุปกรณ์:** {row['item_name']}")
-                        st.write(f"**จำนวนที่ยืม:** {row['quantity']} ชิ้น")
-                        st.write(f"**ผู้ยืม:** {row['borrower_name']}")
-                        if row.get('giver_name'):
-                            st.write(f"**ผู้ให้ยืม/บันทึก:** {row['giver_name']}")
-                        st.write(f"**วันที่ยืม:** {row['borrow_date']}")
-                        
-                        with st.form(key=f"return_form_{row['tx_id']}"):
-                            st.info(f"📌 ผู้รับคืน: **{st.session_state.username}** (บันทึกอัตโนมัติ)")
-                            ret_img_file = st.file_uploader("ถ่ายภาพ/แนบรูปถ่ายตอนคืนอุปกรณ์ (ถ้ามี)", type=["jpg", "jpeg", "png"], key=f"ret_img_{row['tx_id']}")
-                            
-                            if st.form_submit_button(f"✅ รับคืนอุปกรณ์รายการนี้"):
-                                now_time = datetime.now().strftime("%Y-%m-%d %H:%M")
-                                r_img_b64 = None
-                                if ret_img_file is not None:
-                                    r_img_bytes = ret_img_file.read()
-                                    r_img_b64 = base64.b64encode(r_img_bytes).decode("utf-8")
-                                    
-                                run_query("UPDATE transactions SET return_date = ?, status = 'คืนแล้ว', receiver_name = ?, return_image = ? WHERE id = ?", 
-                                          (now_time, st.session_state.username, r_img_b64, row['tx_id']), is_select=False)
-                                
-                                tx_qty = int(row['quantity']) if pd.notnull(row['quantity']) else 1
-                                new_q = int(row['current_q']) + tx_qty
-                                run_query("UPDATE items SET quantity = ?, status = 'ปกติ' WHERE id = ?", (new_q, row['item_id']), is_select=False)
-                                
-                                st.success(f"รับคืน {row['item_name']} จำนวน {tx_qty} ชิ้น เรียบร้อยแล้ว")
-                                st.rerun()
+                        st.write(f"**ชื่ออุปกรณ์:** {item_name}")
+                        st.write(f"**จำนวนที่ยืม:** {t.get('quantity', 1)} ชิ้น")
+                        st.write(f"**ผู้ยืม:** {t.get('borrower_name')}")
+                        if t.get('giver_name'):
+                            st.write(f"**ผู้ให้ยืม/บันทึก:** {get_display_name(t.get('giver_name'))}")
+                        st.write(f"**วันที่ยืม:** {t.get('borrow_date')}")
+
+                        with st.form(key=f"return_form_{t['id']}"):
+                            st.info(f"📌 ผู้รับคืน: **{get_display_name(st.session_state.username)}** (บันทึกอัตโนมัติ)")
+                            ret_img_file = st.file_uploader("ถ่ายภาพ/แนบรูปถ่ายตอนคืนอุปกรณ์ (ถ้ามี)", type=["jpg", "jpeg", "png"], key=f"ret_img_{t['id']}")
+                            if st.form_submit_button("✅ รับคืนอุปกรณ์รายการนี้", type="primary"):
+                                r_img_b64 = compress_image_to_base64(ret_img_file)
+                                tx_qty = int(t.get('quantity', 1))
+                                try:
+                                    with db.client.start_session() as mongo_session:
+                                        with mongo_session.start_transaction():
+                                            returned = db.transactions.update_one(
+                                                {"id": t['id'], "status": "กำลังยืม"},
+                                                {"$set": {"return_date": get_now_str("%Y-%m-%d %H:%M"), "status": "คืนแล้ว",
+                                                          "receiver_name": st.session_state.username, "return_image": r_img_b64}},
+                                                session=mongo_session,
+                                            )
+                                            if not returned.modified_count:
+                                                raise ValueError("รายการนี้ถูกคืนไปแล้ว กรุณารีเฟรชรายการ")
+                                            stock_restored = db.items.update_one(
+                                                {"id": t['item_id']},
+                                                {"$inc": {"quantity": tx_qty}, "$set": {"status": "ปกติ"}},
+                                                session=mongo_session,
+                                            )
+                                            if not stock_restored.matched_count:
+                                                raise ValueError("ไม่พบอุปกรณ์ในคลัง จึงยกเลิกรายการคืน")
+                                    refresh_items()
+                                    clear_tx_cache()
+                                    done(f"รับคืน {item_name} จำนวน {tx_qty} ชิ้น เรียบร้อยแล้ว")
+                                except ValueError as e:
+                                    st.warning(str(e))
+                                except Exception as e:
+                                    st.error(f"บันทึกการคืนไม่สำเร็จ ระบบยกเลิกรายการแล้ว: {e}")
         else:
             st.info("ไม่มีรายการอุปกรณ์ที่กำลังถูกยืมในขณะนี้")
-            
-    with sub_history:
-        st.markdown("#### ประวัติการยืม-คืนทั้งหมด")
-        tx_history = run_query("""
-            SELECT t.id as 'รหัส', i.name as 'ชื่ออุปกรณ์', t.quantity as 'จำนวน', t.borrower_name as 'ผู้ยืม', 
-                   t.giver_name as 'ผู้ให้ยืม', t.receiver_name as 'ผู้รับคืน', t.borrow_date as 'วันที่ยืม', t.return_date as 'วันที่คืน', t.status as 'สถานะ'
-            FROM transactions t JOIN items i ON t.item_id = i.id ORDER BY t.id DESC
-        """)
-        st.dataframe(tx_history, use_container_width=True, hide_index=True)
 
-# --- DIVISION BY ROLE ---
-if st.session_state.role == "แอดมิน":
-    admin_menu = st.tabs([
-        "📋 1. จัดการอุปกรณ์ทั้งหมด", 
-        "📊 2. รายงานการตรวจเช็ค", 
-        "📥 3. อนุมัติคำขอเพิ่มอุปกรณ์", 
-        "🔄 4. ยืม-คืน เครื่องมือ-อุปกรณ์", 
-        "⚙️ 5. ตั้งค่าระบบ & รหัสช่าง"
-    ])
-    
-    with admin_menu[0]:
-        st.subheader("📋 จัดการอุปกรณ์ทั้งหมดในระบบ")
-        tab_list, tab_add_edit, tab_excel_import = st.tabs(["🔍 ดูรายการทั้งหมด", "➕ เพิ่ม/แก้ไขอุปกรณ์", "📥 นำเข้า/รีเซ็ตข้อมูล"])
-        
-        with tab_list:
-            c_f1, c_f2, c_f3 = st.columns([2, 1, 1])
-            search_kw = c_f1.text_input("🔍 ค้นหาชื่ออุปกรณ์...", placeholder="พิมพ์ชื่ออุปกรณ์เพื่อค้นหา")
-            cat_filter = c_f2.selectbox("กรองตามหมวดหลัก", ["ทั้งหมด", "อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"])
-            status_filter = c_f3.selectbox("กรองตามสถานะ", ["ทั้งหมด", "ปกติ", "ชำรุด", "สูญหาย", "ยืม", "อุปกรณ์หมด"])
-            
-            filtered_df = items_df.copy()
-            if search_kw.strip():
-                filtered_df = filtered_df[filtered_df['name'].str.contains(search_kw.strip(), case=False, na=False)]
-            if cat_filter != "ทั้งหมด":
-                filtered_df = filtered_df[filtered_df['category'] == cat_filter]
-            if status_filter != "ทั้งหมด":
-                filtered_df = filtered_df[filtered_df['status'] == status_filter]
-                
-            st.caption(f"แสดงรายการอุปกรณ์ทั้งหมด {len(filtered_df)} จาก {len(items_df)} รายการ")
-            st.dataframe(
-                filtered_df[['id', 'name', 'category', 'subcategory', 'quantity', 'status', 'alert_zero', 'note']], 
-                use_container_width=True, 
-                hide_index=True,
-                height=400
+    def _br_history_section():
+        st.markdown("#### ประวัติการยืม-คืน")
+        tx_history = build_tx_history_df()
+        if not tx_history.empty:
+            tx_col1, tx_col2, tx_col3 = st.columns([2, 2, 1])
+            tx_search = tx_col1.text_input("ค้นหาชื่อผู้ยืม/อุปกรณ์/ผู้บันทึก", key="borrow_history_search")
+            tx_dates = tx_col2.date_input(
+                "ช่วงวันที่ยืม",
+                value=(get_now_th().date() - timedelta(days=30), get_now_th().date()),
+                key="borrow_history_dates",
+            )
+            tx_status = tx_col3.selectbox("สถานะ", ["ทั้งหมด", "กำลังยืม", "คืนแล้ว"], key="borrow_history_status")
+
+            filtered_txs = tx_history.copy()
+            if tx_search.strip():
+                searchable = filtered_txs.fillna("").astype(str).agg(" ".join, axis=1)
+                filtered_txs = filtered_txs[searchable.str.contains(re.escape(tx_search.strip()), case=False, na=False)]
+            if isinstance(tx_dates, (tuple, list)) and len(tx_dates) == 2:
+                tx_start, tx_end = tx_dates
+                borrow_dates = pd.to_datetime(filtered_txs["วันที่ยืม"], errors="coerce").dt.date
+                filtered_txs = filtered_txs[(borrow_dates >= tx_start) & (borrow_dates <= tx_end)]
+            elif isinstance(tx_dates, (tuple, list)) and len(tx_dates) == 1:
+                borrow_dates = pd.to_datetime(filtered_txs["วันที่ยืม"], errors="coerce").dt.date
+                filtered_txs = filtered_txs[borrow_dates == tx_dates[0]]
+            if tx_status != "ทั้งหมด":
+                filtered_txs = filtered_txs[filtered_txs["สถานะ"] == tx_status]
+
+            st.caption(f"พบ {len(filtered_txs)} รายการ จากประวัติ {len(tx_history)} รายการที่โหลด")
+            st.dataframe(filtered_txs, use_container_width=True, hide_index=True)
+            csv_data = filtered_txs.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                "⬇️ ดาวน์โหลดผลลัพธ์เป็น CSV",
+                data=csv_data,
+                file_name=f"borrow_return_history_{get_now_th().strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                key="download_borrow_history_csv",
+                disabled=filtered_txs.empty,
+            )
+        else:
+            st.info("ยังไม่มีประวัติการยืม-คืน")
+
+    render_sections([("📝 ทำรายการยืม", _br_borrow_section), ("🔙 ทำรายการคืน", _br_return_section),
+                     ("📜 ประวัติยืม-คืน", _br_history_section)], "br_sub_sel", st.session_state.get("tech_lite_mode", False))
+
+# =====================================================================
+#  INSPECTION LISTS
+# =====================================================================
+# ---------- ตรวจแบบ "เครื่องมือช่าง": สถานะ / ชำรุด(พร้อมรูป) / แจ้ง LINE / ทะเบียนอุปกรณ์ชำรุด ----------
+POOL_TOOL_KEYWORDS = ("ตาข่ายตักขยะ", "แปรงขัดสระ", "ด้ามจับยาว", "ด้ามจับสั้น", "สายดูดตะกอน", "หัวดูดตะกอน")
+TOOL_STATUS_OPTIONS = ["ปกติ", "ชำรุด", "สูญหาย", "อุปกรณ์หมด", "กำลังใช้งาน"]
+MAX_DEFECT_PHOTOS = 3
+
+def is_pool_tool_item(name):
+    """อุปกรณ์สระว่ายน้ำที่ตรวจแบบเครื่องมือช่าง (เลือกสถานะ) แทนการปรับจำนวนอย่างเดียว"""
+    return any(k in str(name) for k in POOL_TOOL_KEYWORDS)
+
+def photos_required():
+    """แอดมินที่สลับมาโหมดช่าง/ตรวจเองไม่จำเป็นต้องแนบรูป ช่างทั่วไปต้องแนบ"""
+    return st.session_state.get("original_role") != ROLE_ADMIN
+
+def item_status_badge(current_status, borrow_qty, borrower_info=""):
+    if borrow_qty > 0:
+        return "🔵", f"[ถูกยืมโดย {borrower_info}]"
+    if current_status == "ปกติ":
+        return "🟢", "[ปกติ]"
+    if current_status.startswith("กำลังใช้งาน"):
+        return "🟡", f"[{current_status}]"
+    if current_status == "อุปกรณ์หมด":
+        return "🟠", "[อุปกรณ์หมด]"
+    return "🔴", f"[{current_status}]"
+
+def render_item_status_inputs(rid, row, current_status, borrow_qty):
+    """ช่องตรวจสถานะของอุปกรณ์ 1 ชิ้น (ใช้ร่วมกันทั้งเครื่องมือช่างและอุปกรณ์สระที่ตรวจแบบเครื่องมือ)"""
+    base_st = current_status.split(" (")[0] if "(" in current_status else current_status
+    if borrow_qty > 0:
+        base_st = "ยืม"
+    def_idx = TOOL_STATUS_OPTIONS.index(base_st) if base_st in TOOL_STATUS_OPTIONS else 0
+    selected_status = st.selectbox("สถานะการตรวจสอบ *", TOOL_STATUS_OPTIONS, index=def_idx, key=f"status_sel_{rid}")
+    if selected_status == "ปกติ":
+        return
+    orig_q = int(row['orig_quantity'])
+    if selected_status == "กำลังใช้งาน":
+        detail_def = current_status.split("(")[1].replace(")", "") if "กำลังใช้งาน (" in current_status else ""
+        st.text_input("ระบุรายละเอียดการใช้งาน *", value=detail_def, key=f"issue_detail_{rid}")
+        if orig_q > 1:
+            st.number_input("จำนวนชิ้นที่นำไปใช้งาน *", min_value=1, max_value=orig_q, value=1, key=f"issue_qty_{rid}")
+    elif selected_status in ["ชำรุด", "สูญหาย"]:
+        if orig_q > 1:
+            st.number_input(f"จำนวนชิ้นที่{selected_status} *", min_value=1, max_value=orig_q, value=1, key=f"issue_qty_{rid}")
+        if selected_status == "ชำรุด":
+            st.text_input("ระบุอาการ/รายละเอียดที่ชำรุด *", key=f"defect_detail_{rid}")
+            st.file_uploader(
+                "📸 รูปอุปกรณ์ที่ชำรุด" + (" *" if photos_required() else " (แอดมินไม่บังคับ)") + f" (สูงสุด {MAX_DEFECT_PHOTOS} รูป)",
+                type=["jpg", "jpeg", "png"], accept_multiple_files=True,
+                key=f"defect_photos_{rid}_{st.session_state.uploader_version}")
+            st.caption("⚠️ เมื่อบันทึก ระบบจะตัดจำนวนคงเหลือออกตามจำนวนที่ชำรุด และเก็บข้อมูลไว้ที่หัวข้อ 'อุปกรณ์ชำรุด'")
+
+def collect_tool_report(rid, row):
+    """อ่านค่าที่กรอกของอุปกรณ์แบบเครื่องมือ 1 ชิ้น คืน (รายงาน, ข้อความผิดพลาดหรือว่าง)"""
+    sel = st.session_state.get(f"status_sel_{rid}", "ปกติ")
+    rep = {
+        "type": "tool", "flagged": sel != "ปกติ", "status": sel,
+        "detail": (st.session_state.get(f"issue_detail_{rid}", "") or "").strip(),
+        "qty": int(st.session_state.get(f"issue_qty_{rid}", 1) or 1),
+        "defect_detail": "", "defect_files": [],
+    }
+    err = ""
+    if sel == "กำลังใช้งาน" and not rep["detail"]:
+        err = f"❌ {row['name']}: กรุณากรอกรายละเอียดการใช้งาน"
+    elif sel == "ชำรุด":
+        rep["defect_detail"] = (st.session_state.get(f"defect_detail_{rid}", "") or "").strip()
+        rep["defect_files"] = st.session_state.get(f"defect_photos_{rid}_{st.session_state.uploader_version}") or []
+        if not rep["defect_detail"]:
+            err = f"❌ {row['name']}: กรุณาระบุอาการ/รายละเอียดที่ชำรุด"
+        elif photos_required() and not rep["defect_files"]:
+            err = f"❌ {row['name']}: กรุณาแนบรูปอุปกรณ์ที่ชำรุดอย่างน้อย 1 รูป"
+    return rep, err
+
+def apply_tool_report(rid, name, category, orig_q, cur_q, data):
+    """คำนวณการอัปเดตของอุปกรณ์ 1 ชิ้น คืน (ops, สรุป, change, ข้อความแจ้ง LINE, งานบันทึกชำรุด)
+    - ชำรุด: ตัดจำนวนคงเหลือและจำนวนตั้งต้นออกถาวรตามจำนวนที่ชำรุด + สร้างรายการในทะเบียนอุปกรณ์ชำรุด
+    - สถานะอื่น: เหมือนเดิม (ชั่วคราว คืนค่าเมื่อตรวจเป็นปกติ)"""
+    UpdateOne = pymongo.operations.UpdateOne
+    if not data["flagged"]:
+        return [UpdateOne({"id": rid}, {"$set": {"status": "ปกติ", "quantity": orig_q}})], None, None, None, None
+    st_ = data["status"]
+    if st_ == "ชำรุด":
+        q_def = max(1, min(int(data["qty"]), orig_q))
+        new_orig = max(0, orig_q - q_def)
+        ops = [UpdateOne({"id": rid}, {"$set": {"status": "ปกติ" if new_orig > 0 else "ชำรุด",
+                                                  "quantity": new_orig, "orig_quantity": new_orig}})]
+        summary = f"{name}: ชำรุด {q_def} ชิ้น ({data['defect_detail']})"
+        change = {"item_id": rid, "name": name, "old_qty": cur_q, "new_qty": new_orig, "reason": "ชำรุด"} if new_orig < cur_q else None
+        alert = f"🔴 ชำรุด: {name} {q_def} ชิ้น (คงเหลือ {new_orig}) — {data['defect_detail']}"
+        job = {"item_id": rid, "item_name": name, "category": category, "quantity": q_def,
+               "remaining_after": new_orig, "detail": data["defect_detail"], "files": data["defect_files"]}
+        return ops, summary, change, alert, job
+    final_st = f"กำลังใช้งาน ({data['detail']})" if (st_ == "กำลังใช้งาน" and data["detail"]) else st_
+    new_q = 0 if st_ == "อุปกรณ์หมด" else max(0, orig_q - data["qty"])
+    ops = [UpdateOne({"id": rid}, {"$set": {"status": final_st, "quantity": new_q}})]
+    summary = f"{name}: {st_}" + (f" ({data['detail']})" if data["detail"] else "")
+    change = {"item_id": rid, "name": name, "old_qty": cur_q, "new_qty": new_q, "reason": st_} if new_q < cur_q else None
+    alert = None
+    if st_ == "กำลังใช้งาน":
+        alert = f"🟡 กำลังใช้งาน: {name} ({data['detail']})" + (f" {data['qty']} ชิ้น" if data["qty"] > 1 else "")
+    elif st_ == "อุปกรณ์หมด":
+        alert = f"🟠 อุปกรณ์หมด: {name}"
+    return ops, summary, change, alert, None
+
+def store_defect_records(jobs, reporter, insp_id):
+    """บันทึกรายการอุปกรณ์ชำรุด (รูป + รายละเอียด) ลงทะเบียน"""
+    for j in jobs:
+        files = (j.get("files") or [])[:MAX_DEFECT_PHOTOS]
+        photos = "|||".join(compress_image_to_base64(f, max_size=(1000, 1000), quality=70) for f in files)
+        db.defective_items.insert_one({
+            "id": get_next_sequence("defective_items_id"), "item_id": j["item_id"], "item_name": j["item_name"],
+            "category": j["category"], "quantity": j["quantity"], "remaining_after": j["remaining_after"],
+            "detail": j["detail"], "photos": photos, "reported_by": reporter, "reported_at": get_now_str(),
+            "status": "รอดำเนินการ", "inspection_id": insp_id,
+        })
+    if jobs:
+        get_defective_list.clear()
+
+def send_inspection_alert(category, reporter, alert_lines):
+    """ส่งสรุปรายการที่ชำรุด/หมด/กำลังใช้งานเข้า LINE กลุ่ม คืนข้อความหมายเหตุ (ว่างถ้าส่งสำเร็จหรือไม่มีรายการ)"""
+    if not alert_lines:
+        return ""
+    try:
+        cfg = get_iot_config()
+        text = (f"📋 แจ้งผลตรวจ{category}\nผู้ตรวจ: {reporter}\nเวลา: {get_now_str('%d/%m/%Y %H:%M')}\n"
+                + "\n".join(alert_lines))[:4800]
+        ok, info = send_line_message_obj({"type": "text", "text": text}, cfg["line_token"], cfg["line_group_id"])
+        return "" if ok else f" (แต่ส่งแจ้ง LINE ไม่สำเร็จ: {info})"
+    except Exception as e:
+        return f" (แต่ส่งแจ้ง LINE ไม่สำเร็จ: {e})"
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_defective_list():
+    return list(db.defective_items.find({}, {"_id": 0, "photos": 0}).sort("id", -1).limit(500))
+
+@st.cache_data(ttl=600, max_entries=100, show_spinner=False)
+def get_defective_photos(defect_id):
+    d = db.defective_items.find_one({"id": int(defect_id)}, {"_id": 0, "photos": 1}) or {}
+    return [p for p in str(d.get("photos", "")).split("|||") if p]
+
+def _render_defect_manage_actions(rec, ctx_key):
+    sel_id = int(rec["id"])
+    note = st.text_input("หมายเหตุการดำเนินการ (ไม่บังคับ)", key=f"defect_note_{ctx_key}_{sel_id}")
+    c1, c2 = st.columns(2)
+    if c1.button("✅ ซ่อมแล้ว (คืนจำนวนเข้าคลัง)", type="primary", use_container_width=True, key=f"defect_fix_{ctx_key}_{sel_id}"):
+        item = db.items.find_one({"id": int(rec["item_id"])}, {"_id": 0, "status": 1})
+        if item is not None:
+            upd = {"$inc": {"quantity": int(rec["quantity"]), "orig_quantity": int(rec["quantity"])}}
+            if str(item.get("status", "")).startswith("ชำรุด"):
+                upd["$set"] = {"status": "ปกติ"}
+            db.items.update_one({"id": int(rec["item_id"])}, upd)
+        db.defective_items.update_one({"id": sel_id}, {"$set": {
+            "status": "ซ่อมแล้ว", "resolved_by": st.session_state.username,
+            "resolved_at": get_now_str(), "resolve_note": note
+        }})
+        log_audit("DEFECT_REPAIRED", "defective_items", detail=f"#{sel_id} {rec['item_name']} x{rec['quantity']}")
+        get_defective_list.clear()
+        refresh_items()
+        done("บันทึกว่าซ่อมแล้ว และคืนจำนวนเข้าคลังเรียบร้อย")
+    if c2.button("🗑️ ตัดจำหน่าย (ไม่คืนสต็อก)", use_container_width=True, key=f"defect_scrap_{ctx_key}_{sel_id}"):
+        db.defective_items.update_one({"id": sel_id}, {"$set": {
+            "status": "ตัดจำหน่าย", "resolved_by": st.session_state.username,
+            "resolved_at": get_now_str(), "resolve_note": note
+        }})
+        log_audit("DEFECT_SCRAPPED", "defective_items", detail=f"#{sel_id} {rec['item_name']} x{rec['quantity']}")
+        get_defective_list.clear()
+        done("บันทึกการตัดจำหน่ายเรียบร้อย")
+
+def _render_defect_card(rec, can_manage, ctx_key):
+    rid = int(rec["id"])
+    st_val = rec.get("status", "รอดำเนินการ")
+    badge_color = {"รอดำเนินการ": "#f59e0b", "ซ่อมแล้ว": "#10b981", "ตัดจำหน่าย": "#ef4444"}.get(st_val, "#64748b")
+    photos = get_defective_photos(rid)
+    with st.container(border=True):
+        top_l, top_r = st.columns([3.5, 1.2])
+        with top_l:
+            st.markdown(f"### #{rid} · {esc(rec.get('item_name', '-'))}")
+            st.caption(
+                f"หมวด: **{esc(rec.get('category', '-'))}** · "
+                f"ชำรุด: **{rec.get('quantity', 0)}** ชิ้น · "
+                f"คงเหลือหลังตัด: **{rec.get('remaining_after', '-')}** ชิ้น"
+            )
+        with top_r:
+            st.markdown(
+                f"<div style='text-align:right;'><span style='background:{badge_color}22;color:{badge_color};"
+                f"border:1px solid {badge_color}66;padding:4px 10px;border-radius:999px;font-weight:700;font-size:0.85rem;'>"
+                f"{esc(st_val)}</span></div>",
+                unsafe_allow_html=True
+            )
+        st.markdown(f"**อาการที่พบ:** {esc(rec.get('detail', '-') or '-')}")
+        st.caption(
+            f"ผู้แจ้ง: **{esc(rec.get('reported_by', '-'))}** · "
+            f"วันที่แจ้ง: {esc(rec.get('reported_at', '-'))} · "
+            f"รหัสตรวจเช็ค: {esc(rec.get('inspection_id', '-') or '-')}"
+        )
+        if rec.get("resolved_at") or rec.get("resolved_by") or rec.get("resolve_note"):
+            st.info(
+                f"การดำเนินการ: **{esc(rec.get('status', '-'))}** โดย **{esc(rec.get('resolved_by', '-'))}** "
+                f"เมื่อ {esc(rec.get('resolved_at', '-'))}"
+                + (f" — หมายเหตุ: {esc(rec.get('resolve_note', ''))}" if rec.get("resolve_note") else "")
+            )
+        if photos:
+            st.markdown("**รูปภาพอุปกรณ์ที่ชำรุด:**")
+            cols = st.columns(min(len(photos), 3))
+            for i, ph in enumerate(photos):
+                with cols[i % 3]:
+                    st.image(b64_to_bytes(ph), caption=f"#{rid} · รูปที่ {i + 1}", use_container_width=True)
+        else:
+            st.caption("*(ไม่มีรูปภาพแนบ)*")
+        if can_manage and st_val == "รอดำเนินการ":
+            st.markdown("---")
+            _render_defect_manage_actions(rec, f"{ctx_key}_card")
+
+def render_defective_registry(can_manage, ctx_key="default"):
+    """หัวข้อ 'อุปกรณ์ชำรุด': ดูรายการ รูป รายละเอียด (แอดมินจัดการได้: ซ่อมแล้ว/ตัดจำหน่าย)"""
+    st.markdown("#### 🔧 ทะเบียนอุปกรณ์ชำรุด & รูปภาพประกอบ")
+    records = get_defective_list()
+    total_n = len(records)
+    pending_n = sum(1 for r in records if r.get("status") == "รอดำเนินการ")
+    fixed_n = sum(1 for r in records if r.get("status") == "ซ่อมแล้ว")
+    scrapped_n = sum(1 for r in records if r.get("status") == "ตัดจำหน่าย")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("ประวัติชำรุดทั้งหมด", f"{total_n} รายการ")
+    m2.metric("รอดำเนินการ", f"{pending_n} รายการ")
+    m3.metric("ซ่อมแล้ว (คืนคลัง)", f"{fixed_n} รายการ")
+    m4.metric("ตัดจำหน่าย", f"{scrapped_n} รายการ")
+
+    f1, f2, f3 = st.columns([2, 2, 1.3])
+    with f1:
+        q_text = st.text_input("🔍 ค้นหาชื่ออุปกรณ์ / อาการ / ผู้แจ้ง / หมวด", placeholder="พิมพ์คำค้นหา...", key=f"defect_search_{ctx_key}_{int(can_manage)}").strip().lower()
+    with f2:
+        status_pick = st.radio(
+            "สถานะ",
+            ["ทั้งหมด", "รอดำเนินการ", "ซ่อมแล้ว", "ตัดจำหน่าย"],
+            horizontal=True,
+            key=f"defect_status_pick_{ctx_key}_{int(can_manage)}"
+        )
+    with f3:
+        view_mode = st.selectbox(
+            "รูปแบบการดู",
+            ["🖼️ แกลเลอรีรูป + รายละเอียด", "📋 ตาราง + เลือกรายการ"],
+            key=f"defect_view_mode_{ctx_key}_{int(can_manage)}"
+        )
+
+    shown = []
+    for r in records:
+        if status_pick != "ทั้งหมด" and r.get("status") != status_pick:
+            continue
+        if q_text:
+            hay = " ".join([
+                str(r.get("id", "")),
+                str(r.get("item_name", "")),
+                str(r.get("category", "")),
+                str(r.get("detail", "")),
+                str(r.get("reported_by", "")),
+                str(r.get("reported_at", "")),
+                str(r.get("status", "")),
+            ]).lower()
+            if q_text not in hay:
+                continue
+        shown.append(r)
+
+    st.caption(f"แสดง {len(shown)} รายการ จากทั้งหมด {total_n} รายการ")
+    if not shown:
+        st.info("ไม่พบรายการอุปกรณ์ชำรุดตามเงื่อนไขที่เลือก")
+        return
+
+    if view_mode.startswith("🖼️"):
+        for rec in shown:
+            _render_defect_card(rec, can_manage, ctx_key)
+    else:
+        st.dataframe(pd.DataFrame([{
+            "เลขที่": r["id"],
+            "อุปกรณ์": r["item_name"],
+            "หมวด": r.get("category", ""),
+            "จำนวนที่ชำรุด": r["quantity"],
+            "คงเหลือหลังตัด": r.get("remaining_after", "-"),
+            "อาการ": r.get("detail", ""),
+            "ผู้แจ้ง": r.get("reported_by", ""),
+            "วันที่แจ้ง": r.get("reported_at", ""),
+            "สถานะ": r.get("status", ""),
+        } for r in shown]), hide_index=True, use_container_width=True)
+
+        labels = {r["id"]: f"#{r['id']} · {r['item_name']} ×{r['quantity']} · [{r.get('status', '-')}] · {r.get('reported_at', '')[:16]}" for r in shown}
+        sel_id = st.selectbox("เลือกรายการเพื่อดูรูปและรายละเอียด", list(labels.keys()), format_func=lambda k: labels[k],
+                              key=f"defect_sel_{ctx_key}_{int(can_manage)}")
+        rec = next(r for r in shown if r["id"] == sel_id)
+        _render_defect_card(rec, can_manage, f"{ctx_key}_tbl")
+
+def render_tool_inspection_list(tools_all_df):
+    tech_search = st.text_input("🔍 ค้นหาอุปกรณ์ช่าง...", key="tech_search_box")
+    tools_df = tools_all_df
+    if tech_search.strip():
+        tools_df = tools_df[tools_df['name'].str.contains(tech_search.strip(), case=False, na=False)]
+
+    st.caption("💡 คลิกที่ชื่ออุปกรณ์เพื่อตรวจสอบสถานะ · อุปกรณ์ช่างทั่วไปสามารถปรับแก้จำนวนคงเหลือจริงได้ทันที")
+
+    with keyed_container("tech_check_list", height=520):
+        for _, row in tools_df.iterrows():
+            rid = int(row['id'])
+            current_status = str(row['status'])
+            subcat = str(row.get('subcategory', ''))
+            borrow_qty = borrowed_item_map.get(rid, 0)
+            borrower_info = ", ".join(borrower_details_map.get(rid, []))
+            badge_color, status_text = item_status_badge(current_status, borrow_qty, borrower_info)
+
+            with st.expander(f"{badge_color} {row['name']} (คงเหลือ: {row['quantity']})  {status_text}"):
+                if subcat == "อุปกรณ์ช่างทั่วไป":
+                    st.number_input("ปรับจำนวนคงเหลือจริง *", min_value=0, value=int(row['quantity']), step=1, key=f"gen_q_{rid}")
+                else:
+                    render_item_status_inputs(rid, row, current_status, borrow_qty)
+
+                img_bytes = get_item_thumb(rid)
+                if img_bytes:
+                    with st.popover("📷 ดูรูปภาพอุปกรณ์"):
+                        st.image(img_bytes, caption=row['name'], use_container_width=True)
+                else:
+                    st.caption("*(ไม่มีรูปภาพประกอบ)*")
+
+def render_pool_list(pool_all_df):
+    tech_pool_search = st.text_input("🔍 ค้นหาอุปกรณ์สระว่ายน้ำ...", key="tech_pool_search_box")
+    pool_df = pool_all_df
+    if tech_pool_search.strip():
+        pool_df = pool_df[pool_df['name'].str.contains(tech_pool_search.strip(), case=False, na=False)]
+
+    st.caption("💡 เคมีภัณฑ์: ปรับจำนวนคงเหลือ · ตาข่าย แปรง ด้ามจับ สายและหัวดูดตะกอน: เลือกสถานะแบบเครื่องมือช่าง")
+
+    with keyed_container("pool_check_list", height=520):
+        for _, row in pool_df.iterrows():
+            rid = int(row['id'])
+            if is_pool_tool_item(row['name']):
+                current_status = str(row['status'])
+                borrow_qty = borrowed_item_map.get(rid, 0)
+                badge_color, status_text = item_status_badge(current_status, borrow_qty, ", ".join(borrower_details_map.get(rid, [])))
+                with st.expander(f"{badge_color} 🏊 {row['name']} (คงเหลือ: {row['quantity']})  {status_text}"):
+                    render_item_status_inputs(rid, row, current_status, borrow_qty)
+                    img_bytes = get_item_thumb(rid)
+                    if img_bytes:
+                        with st.popover("📷 ดูรูปภาพอุปกรณ์"):
+                            st.image(img_bytes, caption=row['name'], use_container_width=True)
+                    else:
+                        st.caption("*(ไม่มีรูปภาพประกอบ)*")
+            else:
+                with st.expander(f"🏊 {row['name']} (ปัจจุบัน: {row['quantity']} ชิ้น)"):
+                    st.number_input("ปรับจำนวนคงเหลือจริง *", min_value=0, value=int(row['quantity']), step=1, key=f"pool_q_{rid}")
+                    img_bytes = get_item_thumb(rid)
+                    if img_bytes:
+                        with st.popover("📷 ดูรูปภาพอุปกรณ์"):
+                            st.image(img_bytes, caption=row['name'], use_container_width=True)
+                    else:
+                        st.caption("*(ไม่มีรูปภาพประกอบ)*")
+
+def clear_inspection_widget_state():
+    prefixes = ("issue_type_", "issue_detail_", "issue_qty_", "pool_q_", "status_sel_", "gen_q_", "defect_detail_", "defect_photos_")
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and k.startswith(prefixes):
+            del st.session_state[k]
+
+# =====================================================================
+#  ROLE 1: ADMIN VIEW (FULL ACCESS TO ALL 7 MODULES)
+# =====================================================================
+_dialog = getattr(st, "dialog", None) or (lambda *a, **k: (lambda f: f))
+
+# ---------- ลิ้นชัก: ช่วง 17:00-08:00 ต้องยืนยันรหัสผ่านแอดมินก่อนเปิด ----------
+DRAWER_NIGHT_START_HOUR = 17  # ตั้งแต่ 17:00
+DRAWER_NIGHT_END_HOUR = 8     # ถึง 08:00 (ไม่รวม 08:00:00)
+
+def is_drawer_restricted(now=None):
+    h = (now or get_now_th()).hour
+    return h >= DRAWER_NIGHT_START_HOUR or h < DRAWER_NIGHT_END_HOUR
+
+def admin_password_configured():
+    try:
+        return bool(st.secrets["admin"]["password"])
+    except Exception:
+        return False
+
+def verify_admin_password(pw):
+    """ตรวจรหัสแอดมินจาก Secrets เท่านั้น ไม่มีค่าเริ่มต้น (ถ้ายังไม่ได้ตั้ง = ไม่ผ่านเสมอ)"""
+    if not admin_password_configured():
+        return False
+    return safe_equals(pw, st.secrets["admin"]["password"])
+
+def _servo_send_open(origin, verified_night=False):
+    """ส่งคำสั่งเปิดลิ้นชัก + บันทึกประวัติ (ใช้ร่วมกันทุกปุ่มเปิด)"""
+    iot_mgr.publish(cfg_iot["topic_servo_cmd"], "UP")
+    log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+    tag = " (ยืนยันรหัสช่วงกลางคืน)" if verified_night else ""
+    db.iot_logs.insert_one({
+        "datetime": get_now_str(), "system": "SERVO",
+        "location": "Admin Remote", "status": "UP",
+        "raw": f"Admin {st.session_state.username} sent UP [{origin}]{tag}"
+    })
+    st.session_state["servo_cmd"] = {"target": "UP", "ts": time.time()}
+
+_dialog = getattr(st, "dialog", None) or (lambda *a, **k: (lambda f: f))
+
+@_dialog("🔐 ยืนยันรหัสผ่านแอดมิน")
+def servo_night_password_dialog():
+    st.warning("🌙 ช่วง 17:00–08:00 น. ต้องใส่รหัสผ่านแอดมินก่อนเปิดลิ้นชัก")
+    if not admin_password_configured():
+        st.error("ยังไม่ได้ตั้งรหัสแอดมินใน Secrets ([admin] password) จึงเปิดลิ้นชักช่วงกลางคืนไม่ได้")
+    pw = st.text_input("รหัสผ่านแอดมิน", type="password", key="servo_night_pw")
+    origin = st.session_state.get("_servo_pw_origin", "drawer")
+    c1, c2 = st.columns(2)
+    if c1.button("🔓 ยืนยันและเปิดลิ้นชัก", type="primary", use_container_width=True, key="servo_night_ok"):
+        if verify_admin_password(pw):
+            _servo_send_open(origin, verified_night=True)
+            done("ยืนยันรหัสแล้ว ส่งคำสั่ง OPEN เรียบร้อย")
+        else:
+            log_audit("DRAWER_NIGHT_OPEN_DENIED", "MQTT", detail=f"wrong password by {st.session_state.username}")
+            st.error("❌ รหัสผ่านไม่ถูกต้อง ไม่สามารถเปิดลิ้นชักได้")
+    if c2.button("ยกเลิก", use_container_width=True, key="servo_night_cancel"):
+        st.rerun()
+
+def request_servo_open(origin):
+    """คืน True ถ้าเปิดได้เลย (กลางวัน) / False ถ้าต้องยืนยันรหัสก่อน (ระบบจะเปิด dialog ให้เอง)"""
+    if is_drawer_restricted():
+        st.session_state["_servo_pw_origin"] = origin
+        servo_night_password_dialog()
+        return False
+    _servo_send_open(origin)
+    return True
+
+# ---------- แท็บตรวจสอบอุปกรณ์ของช่าง: ครอบเป็น fragment ----------
+# เมื่อช่างพิมพ์/เลือกในรายการ จะรันเฉพาะส่วนนี้ ไม่รันทั้งหน้าใหม่ (ลดอาการหน่วง/แลค)
+_fragment = getattr(st, "fragment", None) or getattr(st, "experimental_fragment", None) or (lambda f: f)
+
+def get_photo_thumb(uploaded_file):
+    """ภาพตัวอย่างขนาดเล็ก (แคชใน session) แทนการแสดงรูปต้นฉบับทุกครั้งที่หน้ารีรัน"""
+    key = f"thumb::{uploaded_file.name}::{uploaded_file.size}"
+    cache = st.session_state.setdefault("_thumb_cache", {})
+    if key not in cache:
+        if len(cache) > 30:
+            cache.clear()
+        try:
+            uploaded_file.seek(0)
+            img = Image.open(uploaded_file)
+            img.draft("RGB", (480, 480))
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((240, 240), Image.Resampling.BILINEAR)
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=70)
+            cache[key] = buf.getvalue()
+        except Exception:
+            return None
+    return cache[key]
+
+@_fragment
+def _render_tech_inspection_tab(tech_category_choice):
+    today_str = get_now_str("%Y-%m-%d")
+
+    if tech_category_choice == "🔧 หมวดอุปกรณ์ช่าง":
+        st.markdown("### 🔧 หมวดอุปกรณ์ช่าง")
+        global_count = get_inspection_count("อุปกรณ์ช่าง", today_str)
+        base_quota = int(get_settings_val('global_daily_quota', '3'))
+        extra_quota = int(get_settings_val(f"extra_quota_{today_str}", '0'))
+        total_allowed = base_quota + extra_quota
+
+        if global_count >= total_allowed:
+            st.error("⚠️ ครบโควตารอบการตรวจสำหรับวันนี้แล้ว (กรุณาติดต่อผู้ออกแบบ/ดูแลระบบเพื่อเพิ่มรอบตรวจพิเศษ)")
+        else:
+            tools_all_df = items_df[(items_df['category'] == 'อุปกรณ์ช่าง') & (items_df['orig_quantity'] > 0)] if not items_df.empty else pd.DataFrame()
+            if not tools_all_df.empty:
+                render_tool_inspection_list(tools_all_df)
+
+                st.markdown("### 📸 รูปถ่ายอุปกรณ์ที่ตรวจเช็ค")
+                st.info("💡 สามารถกดเลือกหรือถ่ายรูปให้ครบทั้ง 4 รูปพร้อมกันในช่องอัปโหลดด้านล่างนี้ได้เลยครับ" if photos_required()
+                        else "💡 โหมดแอดมิน: ไม่จำเป็นต้องแนบรูป (แนบได้ถ้าต้องการ)")
+
+                photo_files = st.file_uploader(
+                    "เลือก / ถ่ายรูปภาพรวมหน้างาน (ครบ 4 รูป)",
+                    type=["jpg", "jpeg", "png"],
+                    accept_multiple_files=True,
+                    key=f"tech_multi_uploader_{st.session_state.uploader_version}"
+                )
+
+                num_photos = len(photo_files) if photo_files else 0
+                st.progress(min(num_photos / 4.0, 1.0), text=f"📸 แนบรูปแล้ว {num_photos}/4 รูป" + ("" if photos_required() else " (ไม่บังคับ)"))
+
+                if photo_files:
+                    cols_prev = st.columns(min(num_photos, 4))
+                    for p_idx, p_file in enumerate(photo_files):
+                        with cols_prev[p_idx % 4]:
+                            _thumb = get_photo_thumb(p_file)
+                            if _thumb:
+                                st.image(_thumb, caption=f"รูปที่ {p_idx + 1}", use_container_width=True)
+
+                if st.button(f"💾 ยืนยันส่งผลตรวจ (รอบที่ {global_count + 1})", type="primary", use_container_width=True):
+                    item_reports, error_msg = {}, ""
+                    for _, row in tools_all_df.iterrows():
+                        rid = int(row['id'])
+                        if str(row.get('subcategory', '')) == "อุปกรณ์ช่างทั่วไป":
+                            item_reports[rid] = {"type": "general", "quantity": int(st.session_state.get(f"gen_q_{rid}", row['quantity']))}
+                        else:
+                            rep_i, err_i = collect_tool_report(rid, row)
+                            item_reports[rid] = rep_i
+                            if err_i and not error_msg:
+                                error_msg = err_i
+
+                    if not error_msg and photos_required() and num_photos < 4:
+                        error_msg = f"❌ กรุณาอัปโหลดรูปถ่ายรวมหน้างานให้ครบ 4 รูป (ปัจจุบันเลือกแล้ว {num_photos} รูป)"
+
+                    if error_msg:
+                        st.error(error_msg)
+                    else:
+                        with st.spinner("กำลังบันทึกผลการตรวจ..."):
+                            photos_b64 = [compress_image_to_base64(f, max_size=(1000, 1000), quality=70) for f in (photo_files or [])]
+                            flagged_summaries, bulk_operations, changes_list, alert_lines, defect_jobs = [], [], [], [], []
+                            row_map = tools_all_df.set_index('id')
+
+                            for item_id, data in item_reports.items():
+                                orig_q = int(row_map.loc[item_id, 'orig_quantity'])
+                                cur_q = int(row_map.loc[item_id, 'quantity'])
+                                item_name = row_map.loc[item_id, 'name']
+                                if data["type"] == "general":
+                                    new_q = data["quantity"]
+                                    bulk_operations.append(pymongo.operations.UpdateOne(
+                                        {"id": item_id}, {"$set": {"quantity": new_q, "orig_quantity": new_q, "status": "ปกติ"}}))
+                                    if new_q != cur_q:
+                                        flagged_summaries.append(f"{item_name}: ปรับสต็อกเหลือ {new_q} ชิ้น")
+                                    if new_q < cur_q:
+                                        changes_list.append({"item_id": int(item_id), "name": item_name, "old_qty": cur_q, "new_qty": new_q, "reason": "ปรับสต็อก"})
+                                else:
+                                    ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(int(item_id), item_name, "อุปกรณ์ช่าง", orig_q, cur_q, data)
+                                    bulk_operations.extend(ops_i)
+                                    if summ_i: flagged_summaries.append(summ_i)
+                                    if chg_i: changes_list.append(chg_i)
+                                    if alert_i: alert_lines.append(alert_i)
+                                    if job_i: defect_jobs.append(job_i)
+
+                            if bulk_operations:
+                                db.items.bulk_write(bulk_operations, ordered=False)
+
+                            summary_details = ", ".join(flagged_summaries) if flagged_summaries else "ปกติทุกรายการ"
+                            insp_id = get_next_sequence("inspections_id")
+                            reporter = get_display_name(st.session_state.username)
+                            store_defect_records(defect_jobs, reporter, insp_id)
+                            save_inspection_once({
+                                "id": insp_id,
+                                "tech_name": st.session_state.username,
+                                "category": "อุปกรณ์ช่าง",
+                                "inspection_date": get_now_str("%Y-%m-%d %H:%M:%S"),
+                                "session_num": global_count + 1,
+                                "details": f"รอบที่ {global_count + 1} | รายการผิดปกติ: {summary_details}",
+                                "changes": changes_list,
+                                "photos": "|||".join(photos_b64)
+                            })
+                            line_note = send_inspection_alert("อุปกรณ์ช่าง", reporter, alert_lines)
+
+                        refresh_items()
+                        get_inspection_count.clear()
+                        clear_inspection_cache()
+                        clear_inspection_widget_state()
+                        st.session_state.uploader_version += 1
+                        done("บันทึกผลการตรวจสอบเรียบร้อยแล้ว!" + line_note)
+            else:
+                st.info("ไม่มีอุปกรณ์ช่างให้ตรวจสอบในขณะนี้")
+    else:
+        st.markdown("### 🏊 หมวดอุปกรณ์สระว่ายน้ำ")
+        pool_all_df = items_df[items_df['category'] == 'อุปกรณ์สระว่ายน้ำ'] if not items_df.empty else pd.DataFrame()
+        if not pool_all_df.empty:
+            render_pool_list(pool_all_df)
+
+            st.markdown("### 📸 รูปถ่ายอุปกรณ์ที่ตรวจเช็ค")
+            pool_photo_files = st.file_uploader(
+                "เลือก / ถ่ายรูปภาพสระว่ายน้ำรวม (ครบ 4 รูป)",
+                type=["jpg", "jpeg", "png"],
+                accept_multiple_files=True,
+                key=f"tech_pool_multi_{st.session_state.uploader_version}"
             )
 
-        with tab_add_edit:
-            sub_a, sub_e = st.tabs(["➕ เพิ่มอุปกรณ์ใหม่", "✏️ แก้ไข/ลบ รายการ"])
-            with sub_a:
-                with st.form("add_item_form_new", clear_on_submit=True):
-                    name = st.text_input("ชื่ออุปกรณ์ *")
-                    category = st.selectbox("หมวดหมู่หลัก *", ["อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"])
-                    if category == "อุปกรณ์ช่าง":
-                        subcategory = st.selectbox("หมวดหมู่ย่อย *", ["เครื่องมือช่าง", "อุปกรณ์ช่างทั่วไป"])
-                    else:
-                        subcategory = "เคมีภัณฑ์"
-                        st.info("📌 หมวดหมู่ย่อยถูกกำหนดเป็น: **เคมีภัณฑ์** โดยอัตโนมัติ")
-                        
-                    quantity = st.number_input("จำนวน (ชิ้น)", min_value=1, value=1)
-                    status = st.selectbox("สภาพเริ่มต้น", ["ปกติ", "ชำรุด", "สูญหาย", "อุปกรณ์หมด"])
-                    
-                    alert_zero = st.checkbox("🔔 แจ้งเตือนเมื่อจำนวนเหลือ 0 (ค่าเริ่มต้นเตือนที่ 1)")
-                    
-                    note = st.text_area("หมายเหตุ")
-                    uploaded_file = st.file_uploader("อัปโหลดรูปภาพอุปกรณ์", type=["jpg", "jpeg", "png"])
-                    
-                    if st.form_submit_button("บันทึกอุปกรณ์ใหม่"):
-                        if name.strip():
-                            img_base64 = None
-                            if uploaded_file is not None:
-                                img_bytes = uploaded_file.read()
-                                img_base64 = base64.b64encode(img_bytes).decode("utf-8")
-                            az_val = 1 if alert_zero else 0
-                            run_query("INSERT INTO items (name, category, subcategory, quantity, status, alert_zero, note, image) VALUES (?,?,?,?,?,?,?,?)",
-                                      (name, category, subcategory, quantity, status, az_val, note, img_base64), is_select=False)
-                            st.success("เพิ่มอุปกรณ์สำเร็จ!")
-                            st.rerun()
-                        else:
-                            st.error("กรุณากรอกชื่ออุปกรณ์")
-                            
-            with sub_e:
-                if not items_df.empty:
-                    selected_item_id = st.selectbox("เลือกอุปกรณ์ที่ต้องการแก้ไข", items_df['id'].astype(str) + " - " + items_df['name'])
-                    if selected_item_id:
-                        item_id_int = int(selected_item_id.split(" - ")[0])
-                        current_item = items_df[items_df['id'] == item_id_int].iloc[0]
-                        
-                        with st.form(f"edit_form_{item_id_int}"):
-                            e_name = st.text_input("ชื่ออุปกรณ์", value=current_item['name'])
-                            e_category = st.selectbox("หมวดหมู่หลัก", ["อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"], index=0 if current_item['category']=="อุปกรณ์ช่าง" else 1)
-                            
-                            if e_category == "อุปกรณ์ช่าง":
-                                sub_idx = 0 if current_item['subcategory'] == "เครื่องมือช่าง" else 1
-                                e_subcat = st.selectbox("หมวดหมู่ย่อย", ["เครื่องมือช่าง", "อุปกรณ์ช่างทั่วไป"], index=sub_idx)
-                            else:
-                                e_subcat = "เคมีภัณฑ์"
-                                st.info("📌 หมวดหมู่ย่อยถูกกำหนดเป็น: **เคมีภัณฑ์** โดยอัตโนมัติ")
-                                
-                            e_quantity = st.number_input("จำนวน", min_value=0, value=int(current_item['quantity']))
-                            status_list = ["ปกติ", "ชำรุด", "สูญหาย", "ยืม", "อุปกรณ์หมด"]
-                            e_status = st.selectbox("สถานะ", status_list, index=status_list.index(current_item['status']) if current_item['status'] in status_list else 0)
-                            
-                            e_alert_zero = st.checkbox("🔔 แจ้งเตือนเมื่อจำนวนเหลือ 0", value=bool(current_item.get('alert_zero', 0)))
-                            
-                            e_note = st.text_area("หมายเหตุ", value=current_item['note'] if current_item['note'] else "")
-                            
-                            pil_img = get_pil_image_from_base64(current_item['image'])
-                            if pil_img:
-                                st.image(pil_img, width=150, caption="รูปภาพปัจจุบัน")
-                            e_file = st.file_uploader("เปลี่ยนรูปภาพใหม่ (ถ้ามี)", type=["jpg", "jpeg", "png"], key=f"file_{item_id_int}")
-                            
-                            col_e1, col_e2 = st.columns(2)
-                            if col_e1.form_submit_button("บันทึกการแก้ไข", type="primary"):
-                                img_base64 = current_item['image']
-                                if e_file is not None:
-                                    img_bytes = e_file.read()
-                                    img_base64 = base64.b64encode(img_bytes).decode("utf-8")
-                                az_val = 1 if e_alert_zero else 0
-                                run_query("UPDATE items SET name=?, category=?, subcategory=?, quantity=?, status=?, alert_zero=?, note=?, image=? WHERE id=?",
-                                          (e_name, e_category, e_subcat, e_quantity, e_status, az_val, e_note, img_base64, item_id_int), is_select=False)
-                                st.success("อัปเดตข้อมูลสำเร็จ!")
-                                st.rerun()
-                            if col_e2.form_submit_button("ลบอุปกรณ์นี้", type="secondary"):
-                                run_query("DELETE FROM items WHERE id=?", (item_id_int,), is_select=False)
-                                st.success("ลบเรียบร้อยแล้ว!")
-                                st.rerun()
+            num_pool_photos = len(pool_photo_files) if pool_photo_files else 0
+            st.progress(min(num_pool_photos / 4.0, 1.0), text=f"📸 แนบรูปแล้ว {num_pool_photos}/4 รูป" + ("" if photos_required() else " (ไม่บังคับ)"))
 
-        with tab_excel_import:
-            st.markdown("### ⚡ โหลดชุดข้อมูลตั้งต้นทั้งหมด")
-            if st.button("🚀 รีเซ็ตและโหลดอุปกรณ์ทั้งหมด 54 รายการ", type="primary"):
-                run_query("DELETE FROM items", is_select=False)
-                run_query("DELETE FROM sqlite_sequence WHERE name='items'", is_select=False)
-                conn = sqlite3.connect("inventory_pro.db", check_same_thread=False)
-                c = conn.cursor()
-                c.executemany("INSERT INTO items (name, category, subcategory, quantity, status, alert_zero, note, image) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", 
-                              [(i[0], i[1], i[2], i[3], i[4], 0, i[5], i[6]) for i in DEFAULT_INITIAL_ITEMS])
-                conn.commit()
-                conn.close()
-                st.success("นำเข้าอุปกรณ์ทั้งหมดสำเร็จ!")
+            if pool_photo_files:
+                cols_pool_prev = st.columns(min(num_pool_photos, 4))
+                for p_idx, p_file in enumerate(pool_photo_files):
+                    with cols_pool_prev[p_idx % 4]:
+                        st.image(p_file, caption=f"รูปที่ {p_idx + 1}", use_container_width=True)
+
+            if st.button("💾 บันทึกจำนวนอุปกรณ์สระว่ายน้ำ", type="primary", use_container_width=True):
+                row_map = pool_all_df.set_index('id')
+                pool_reports, pool_err = {}, ""
+                for item_id in pool_all_df['id']:
+                    rid = int(item_id)
+                    if is_pool_tool_item(row_map.loc[rid, 'name']):
+                        rep_p, err_p = collect_tool_report(rid, row_map.loc[rid])
+                        pool_reports[rid] = rep_p
+                        if err_p and not pool_err:
+                            pool_err = err_p
+                if pool_err:
+                    st.error(pool_err)
+                elif photos_required() and num_pool_photos < 4:
+                    st.error(f"❌ กรุณาอัปโหลดรูปถ่ายรวมหน้างานสระว่ายน้ำให้ครบ 4 รูป (ปัจจุบันเลือกแล้ว {num_pool_photos} รูป)")
+                else:
+                    with st.spinner("กำลังบันทึกข้อมูล..."):
+                        photos_b64 = [compress_image_to_base64(f, max_size=(1000, 1000), quality=70) for f in (pool_photo_files or [])]
+                        pool_summaries, bulk_pool_ops, pool_changes, alert_lines, defect_jobs = [], [], [], [], []
+
+                        for item_id in pool_all_df['id']:
+                            rid = int(item_id)
+                            name_i = row_map.loc[rid, 'name']
+                            old_q = int(row_map.loc[rid, 'quantity'])
+                            if rid in pool_reports:
+                                ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(
+                                    rid, name_i, "อุปกรณ์สระว่ายน้ำ", int(row_map.loc[rid, 'orig_quantity']), old_q, pool_reports[rid])
+                                bulk_pool_ops.extend(ops_i)
+                                if summ_i: pool_summaries.append(summ_i)
+                                if chg_i: pool_changes.append(chg_i)
+                                if alert_i: alert_lines.append(alert_i)
+                                if job_i: defect_jobs.append(job_i)
+                                continue
+                            key = f"pool_q_{rid}"
+                            if key not in st.session_state:
+                                continue
+                            q_val = int(st.session_state[key])
+                            if q_val != old_q:
+                                bulk_pool_ops.append(pymongo.operations.UpdateOne({"id": rid}, {"$set": {"quantity": q_val, "orig_quantity": q_val}}))
+                                pool_summaries.append(f"{name_i}: ปรับจาก {old_q} เหลือ {q_val}")
+                                if q_val < old_q:
+                                    pool_changes.append({"item_id": rid, "name": name_i, "old_qty": old_q, "new_qty": q_val, "reason": "ปรับจำนวน"})
+
+                        if bulk_pool_ops:
+                            db.items.bulk_write(bulk_pool_ops, ordered=False)
+
+                        summary_note = "อัปเดตจำนวนอุปกรณ์สระว่ายน้ำ" + (f" | การเปลี่ยนแปลง: {', '.join(pool_summaries)}" if pool_summaries else "")
+                        insp_id = get_next_sequence("inspections_id")
+                        reporter = get_display_name(st.session_state.username)
+                        store_defect_records(defect_jobs, reporter, insp_id)
+                        inspection_saved = save_inspection_once({
+                            "id": insp_id,
+                            "tech_name": st.session_state.username,
+                            "category": "อุปกรณ์สระว่ายน้ำ",
+                            "inspection_date": get_now_str("%Y-%m-%d %H:%M:%S"),
+                            "session_num": 1,
+                            "details": summary_note,
+                            "changes": pool_changes,
+                            "photos": "|||".join(photos_b64)
+                        })
+                        line_note = send_inspection_alert("อุปกรณ์สระว่ายน้ำ", reporter, alert_lines)
+
+                    refresh_items()
+                    get_inspection_count.clear()
+                    clear_inspection_cache()
+                    clear_inspection_widget_state()
+                    st.session_state.uploader_version += 1
+                    done(
+                        ("อัปเดตจำนวนอุปกรณ์สระว่ายน้ำเรียบร้อยแล้ว!" if inspection_saved
+                         else "รายการตรวจนี้ถูกบันทึกแล้ว ระบบไม่เพิ่มประวัติซ้ำ") + line_note,
+                        icon="✅" if inspection_saved else "ℹ️",
+                    )
+        else:
+            st.info("ไม่มีอุปกรณ์สระว่ายน้ำในระบบ")
+
+if st.session_state.role == ROLE_ADMIN:
+    _pending_defect_cnt = sum(1 for _r in get_defective_list() if _r.get("status") == "รอดำเนินการ")
+    _defect_nav_label = f"🔧 3. อุปกรณ์ชำรุด & รูปภาพ ({_pending_defect_cnt})" if _pending_defect_cnt else "🔧 3. อุปกรณ์ชำรุด & รูปภาพ"
+    ADMIN_NAV_ITEMS = [
+        "📊 1. ภาพรวมระบบ (Overview)",
+        "🛠️ 2. คลังอุปกรณ์ช่าง & สระว่ายน้ำ",
+        _defect_nav_label,
+        "🗄️ 4. ควบคุมลิ้นชัก",
+        "💧 5. Water Alarm System",
+        "🚨 6. Fire Alarm System",
+        "☀️ 7. ระบบโซล่าเซลล์",
+        "⚙️ 8. ตั้งค่าระบบ & บัญชีผู้ใช้งาน"
+    ]
+
+    with st.sidebar:
+        st.markdown("""
+        <div class="brand-box">
+          <div class="brand-logo">K</div>
+          <div>
+            <div class="brand-title">KAVE TOWN SHIFT</div>
+            <div class="brand-sub">Admin Dashboard V2</div>
+          </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown(
+            f'<div class="user-card"><div class="avatar">{esc(st.session_state.username[:1].upper() if st.session_state.username else "A")}</div>'
+            f'<div><div class="u-name">{esc(get_display_name(st.session_state.username))}</div>'
+            f'<div class="u-role">{esc(st.session_state.role)}</div></div></div>',
+            unsafe_allow_html=True
+        )
+
+        st.caption("OVERVIEW & MODULES")
+        selected_admin_module = st.radio(
+            "เมนูควบคุมหลัก",
+            ADMIN_NAV_ITEMS,
+            label_visibility="collapsed",
+            key="admin_sidebar_nav"
+        )
+
+        st.markdown("---")
+        st.caption("SYSTEM TELEMETRY")
+        mqtt_badge = "🟢 Online" if iot_mgr.connected else "🔴 Offline"
+        servo_badge = "🔓 OPEN" if iot_mgr.servo_status == "UP" else "🔒 LOCK"
+        fire_badge = "🚨 ALERT" if iot_mgr.fire_status == "ALERT" else "🟢 NORMAL"
+        water_any_alarm = any(v == "ALARM" for v in iot_mgr.water_status.values())
+        water_badge = "🚨 ALARM" if water_any_alarm else "🟢 NORMAL"
+
+        st.markdown(f"""
+        <div style="font-size:0.77rem; line-height:1.85; background:rgba(15,23,42,0.55); padding:0.65rem 0.8rem; border-radius:12px; border:1px solid var(--glass-border);">
+          <div><b>MQTT Broker:</b> {mqtt_badge}</div>
+          <div><b>Servo Drawer:</b> {servo_badge}</div>
+          <div><b>Water Pumps:</b> {water_badge}</div>
+          <div><b>Fire Alarm:</b> {fire_badge}</div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        if st.button("🔄 รีเฟรชการเชื่อมต่อ MQTT", use_container_width=True):
+            iot_mgr.connect()
+            st.toast("รีเฟรชการเชื่อมต่อ MQTT แล้ว", icon="📡")
+            st.rerun()
+
+        st.markdown("---")
+        with st.expander("👤 สลับมุมมอง / ออกจากระบบ", expanded=False):
+            if st.session_state.original_role == ROLE_ADMIN:
+                if st.button("🔀 สลับเป็น 'ช่างประจำอาคารพิเศษ'", use_container_width=True):
+                    switch_role(ROLE_TECH_SP)
+            if st.button("🚪 ออกจากระบบ (Logout)", type="primary", use_container_width=True, key="sidebar_logout_btn"):
+                if st.session_state.get("token"):
+                    db.sessions.delete_one({"token": st.session_state.token})
+                if cookie_manager is not None:
+                    try:
+                        cookie_manager.delete(cookie=LS_KEY)
+                    except Exception:
+                        pass
+                if local_store is not None:
+                    try:
+                        local_store.deleteItem(LS_KEY, key="ls_del_token")
+                    except Exception:
+                        pass
+                st.session_state.logged_in = False
+                st.session_state.role = None
+                st.session_state.username = ""
+                st.session_state.original_role = None
+                st.session_state.token = None
+                st.query_params.clear()
                 st.rerun()
 
-    with admin_menu[1]:
-        st.subheader("📊 รายการตรวจเช็คสภาพอุปกรณ์")
-        st.markdown("#### 🧰 อุปกรณ์ที่ชำรุด")
-        damaged_df = run_query("SELECT id, item_name as 'อุปกรณ์', quantity as 'จำนวนชำรุด', detail as 'รายละเอียด', reported_by as 'ผู้แจ้ง', report_date as 'วันที่แจ้ง', image FROM damaged_items ORDER BY id DESC")
-        if not damaged_df.empty:
-            st.dataframe(damaged_df.drop(columns=['image']), use_container_width=True, hide_index=True)
-            for _, broken in damaged_df.iterrows():
-                with st.expander(f"{broken['อุปกรณ์']} | {broken['วันที่แจ้ง']} | จำนวน {broken['จำนวนชำรุด']} ชิ้น"):
-                    st.write(broken['รายละเอียด'])
-                    broken_img = get_pil_image_from_base64(broken['image'])
-                    if broken_img:
-                        st.image(broken_img, width=320)
-        else:
-            st.info("ยังไม่มีรายการอุปกรณ์ชำรุด")
-        st.markdown("---")
-        report_type = st.radio("เลือกมุมมองรายงาน", ["รายวัน (Daily)", "รายเดือน (Monthly)", "รายปี (Yearly)", "ประวัติทั้งหมด"], horizontal=True)
-        inspections_df = run_query("SELECT * FROM inspections ORDER BY id DESC")
-        
-        if not inspections_df.empty:
-            inspections_df['inspection_date'] = pd.to_datetime(inspections_df['inspection_date'])
-            now_dt = datetime.now()
-            if report_type == "รายวัน (Daily)":
-                target_date = st.date_input("เลือกวันที่", value=now_dt.date())
-                filtered_df = inspections_df[inspections_df['inspection_date'].dt.date == target_date]
-            elif report_type == "รายเดือน (Monthly)":
-                col_m1, col_m2 = st.columns(2)
-                selected_month = col_m1.selectbox("เดือน", list(range(1, 13)), index=now_dt.month-1)
-                selected_year = col_m2.number_input("ปี (ค.ศ.)", value=now_dt.year)
-                filtered_df = inspections_df[(inspections_df['inspection_date'].dt.month == selected_month) & (inspections_df['inspection_date'].dt.year == selected_year)]
-            elif report_type == "รายปี (Yearly)":
-                selected_year = st.number_input("ปี ค.ศ.", value=now_dt.year)
-                filtered_df = inspections_df[inspections_df['inspection_date'].dt.year == selected_year]
-            else:
-                filtered_df = inspections_df
-            
-            st.dataframe(filtered_df[['id', 'tech_name', 'category', 'inspection_date', 'session_num', 'details']], use_container_width=True, hide_index=True)
-            
-            st.markdown("---")
-            st.markdown("#### 📸 ดูรายละเอียดและรูปถ่ายหน้างานของการตรวจเช็ค")
-            for _, row in filtered_df.iterrows():
-                date_str_show = row['inspection_date'].strftime("%Y-%m-%d %H:%M:%S")
-                with st.expander(f"📌 {date_str_show} | ผู้ตรวจ: {row['tech_name']} | หมวด: {row['category']} (รอบที่ {row['session_num']})"):
-                    st.write(f"📝 **รายละเอียดการตรวจ:** {row['details']}")
-                    photos_raw = row['photos']
-                    if pd.notnull(photos_raw) and str(photos_raw).strip():
-                        photo_list = str(photos_raw).split("|||")
-                        st.write(f"จำนวนรูปถ่ายทั้งหมด: **{len(photo_list)} รูป**")
-                        cols_p = st.columns(min(len(photo_list), 4))
-                        for idx, p_b64 in enumerate(photo_list):
-                            col_idx = idx % 4
-                            p_img = get_pil_image_from_base64(p_b64)
-                            if p_img:
-                                cols_p[col_idx].image(p_img, caption=f"รูปที่ {idx+1}", use_container_width=True)
-                    else:
-                        st.info("*(การตรวจเช็ครอบนี้ไม่ได้อัปโหลดรูปถ่ายรวม)*")
-        else:
-            st.info("ยังไม่มีประวัติการตรวจเช็คจากช่างในระบบ")
+    # Admin Top Hero Banner
+    cfg_iot = get_iot_config()
+    mqtt_cls = "ok" if iot_mgr.connected else "bad"
+    mqtt_txt = "MQTT: ONLINE" if iot_mgr.connected else "MQTT: OFFLINE"
+    _fire_online = iot_mgr.fire_device_online()
+    if not _fire_online:
+        fire_cls, fire_txt = "bad", "FIRE: ESP32 OFFLINE"
+    elif iot_mgr.fire_status == "ALERT":
+        fire_cls, fire_txt = "bad", "FIRE: ALERT"
+    else:
+        fire_cls, fire_txt = "ok", "FIRE: CLEAR · ONLINE"
+    water_alarm_cnt = sum(1 for v in iot_mgr.water_status.values() if v == "ALARM")
+    water_cls = "bad" if water_alarm_cnt > 0 else "ok"
+    water_txt = f"WATER ALARM: {water_alarm_cnt}" if water_alarm_cnt else "WATER: NORMAL"
+    servo_cls = "info" if iot_mgr.servo_status == "UP" else "ok"
+    servo_txt = "DRAWER: OPEN" if iot_mgr.servo_status == "UP" else "DRAWER: LOCK"
 
-    # --- เมนูแอดมิน: อนุมัติคำขอเพิ่มอุปกรณ์ & ประวัติการอนุมัติ (แยกจากระบบยืม-คืน) ---
-    with admin_menu[2]:
-        st.subheader("📥 จัดการคำขอเพิ่มอุปกรณ์เข้าคลัง")
-        sub_req_pending, sub_req_history = st.tabs(["📥 คำขอที่รออนุมัติ", "📜 ประวัติการอนุมัติคำขอ"])
-        
-        with sub_req_pending:
-            pending_requests = run_query("""
-                SELECT r.id, r.tech_name, i.name as item_name, r.quantity, r.note, r.request_date, r.item_id, i.quantity as current_stock
-                FROM requisition_requests r JOIN items i ON r.item_id = i.id
-                WHERE r.status = 'รออนุมัติ' ORDER BY r.id DESC
-            """)
-            
-            if not pending_requests.empty:
-                for _, req in pending_requests.iterrows():
-                    with st.container():
-                        st.write(f"🆔 **รหัสคำขอ:** #{req['id']} | 👤 **ผู้ขอเพิ่ม:** {req['tech_name']} | 📅 **วันที่ขอ:** {req['request_date']}")
-                        st.write(f"📦 **อุปกรณ์:** {req['item_name']} | **จำนวนที่ขอเพิ่ม:** +{req['quantity']} ชิ้น (คงเหลือในคลังปัจจุบัน: {req['current_stock']})")
-                        st.write(f"📝 **หมายเหตุ/เหตุผล:** {req['note']}")
-                        
-                        col_app1, col_app2 = st.columns(2)
-                        if col_app1.button(f"✅ อนุมัติ (เพิ่มจำนวนเข้าคลัง)", key=f"approve_{req['id']}"):
-                            new_stock = int(req['current_stock']) + int(req['quantity'])
-                            now_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            run_query("UPDATE items SET quantity = ?, status = 'ปกติ' WHERE id = ?", (new_stock, req['item_id']), is_select=False)
-                            run_query("UPDATE requisition_requests SET status = 'อนุมัติ', approval_date = ? WHERE id = ?", (now_time, req['id']), is_select=False)
-                            st.success(f"อนุมัติคำขอ #{req['id']} เรียบร้อยแล้ว (เพิ่มจำนวนในคลังเป็น {new_stock} ชิ้น)")
-                            st.rerun()
-                            
-                        if col_app2.button(f"❌ ไม่อนุมัติ", key=f"reject_{req['id']}"):
-                            now_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            run_query("UPDATE requisition_requests SET status = 'ไม่อนุมัติ', approval_date = ? WHERE id = ?", (now_time, req['id']), is_select=False)
-                            st.warning(f"ปฏิเสธคำขอ #{req['id']} เรียบร้อยแล้ว")
-                            st.rerun()
+    st.markdown(f"""
+    <div class="app-hero">
+      <div>
+        <div class="t">🛠️ KAVE TOWN SHIFT · ADMIN COMMAND DASHBOARD</div>
+        <div class="s">วันที่ {get_now_str("%d/%m/%Y %H:%M")} · ผู้ดูแลระบบ: <b>{esc(get_display_name(st.session_state.username))}</b></div>
+      </div>
+      <div class="badge-row">
+        <span class="status-pill-top {mqtt_cls}">📡 {mqtt_txt}</span>
+        <span class="status-pill-top {servo_cls}">🗄️ {servo_txt}</span>
+        <span class="status-pill-top {water_cls}">💧 {water_txt}</span>
+        <span class="status-pill-top {fire_cls}">🔥 {fire_txt}</span>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if pending_reqs_all:
+        st.markdown(
+            f'<div class="req-banner"><div style="font-size:1.5rem;">📥</div><div>'
+            f'<div style="font-weight:700; color:#E0F2FE;">มีคำขอเบิกของรออนุมัติ {len(pending_reqs_all)} รายการ</div>'
+            f'<div style="font-size:0.78rem; color:#BAE6FD;">ไปที่เมนู "2. คลังอุปกรณ์ช่าง & สระว่ายน้ำ -> อนุมัติคำขอเพิ่มอุปกรณ์" เพื่อพิจารณา</div></div></div>',
+            unsafe_allow_html=True
+        )
+
+    system_alert_messages = []
+    if overdue_reqs:
+        system_alert_messages.append(
+            f"มีคำขอ {len(overdue_reqs)} รายการรออนุมัติเกิน {pending_req_alert_hours} ชั่วโมง"
+        )
+    if not iot_mgr.connected:
+        system_alert_messages.append("MQTT Broker ขาดการเชื่อมต่อ")
+    offline_water_nodes = [
+        {"A": "อาคาร A", "B": "อาคาร B", "C": "อาคาร C", "D": "อาคาร D", "UNDERGROUND": "สระว่ายน้ำใต้ดิน"}.get(node, node)
+        for node, online in iot_mgr.water_online.items() if not online
+    ]
+    if offline_water_nodes:
+        system_alert_messages.append("จุดตรวจวัดน้ำออฟไลน์: " + ", ".join(offline_water_nodes))
+    if system_alert_messages:
+        with st.expander(f"🔔 การแจ้งเตือนระบบ ({len(system_alert_messages)})", expanded=True):
+            for alert_message in system_alert_messages:
+                st.warning(alert_message)
+
+    # -----------------------------------------------------------------
+    # MODULE 1: EXECUTIVE OVERVIEW (Admin Dashboard V2 Glass Grid)
+    # -----------------------------------------------------------------
+    if selected_admin_module.startswith("📊 1."):
+        st.subheader("📊 ภาพรวมศูนย์ควบคุม (Executive Overview)")
+
+        _ov_df, _ov_err = get_solar_sheet_df()
+        if _ov_df is not None and not _ov_df.empty:
+            _ov_last = _ov_df.iloc[-1]
+            soc_disp = f"{int(_ov_last['soc'])}%"
+            pv_disp = f"{int(_ov_last['pv'])} W"
+        else:
+            soc_disp, pv_disp = "--%", "-- W"
+
+        st.markdown(f"""
+        <div class="kpi-grid">
+          <div class="glass-kpi">
+            <div class="top"><span class="lbl">รายการอุปกรณ์ทั้งหมด</span><span class="ic-badge">🛠️</span></div>
+            <div class="val"><span class="cnt" style="--n:{len(items_df)}"></span></div>
+            <div class="sub">สภาพปกติพร้อมใช้งาน {len(items_df) - abn_cnt} รายการ</div>
+          </div>
+          <div class="glass-kpi">
+            <div class="top"><span class="lbl">ชำรุด / กำลังใช้งาน / หมด</span><span class="ic-badge">⚠️</span></div>
+            <div class="val" style="color:{'#F87171' if abn_cnt else '#34D399'} !important;"><span class="cnt" style="--n:{abn_cnt}"></span></div>
+            <div class="sub">สต็อกเหลือน้อยกว่าเกณฑ์: {low_cnt} รายการ</div>
+          </div>
+          <div class="glass-kpi">
+            <div class="top"><span class="lbl">กำลังถูกยืม / รออนุมัติเบิก</span><span class="ic-badge">📦</span></div>
+            <div class="val"><span class="cnt" style="--n:{borrowed_cnt}"></span> / <span class="cnt" style="--n:{len(pending_reqs_all)}"></span></div>
+            <div class="sub">ยืมอยู่ {borrowed_cnt} รายการ · รออนุมัติ {len(pending_reqs_all)} รายการ</div>
+          </div>
+          <div class="glass-kpi">
+            <div class="top"><span class="lbl">ระบบปั๊มน้ำ (Water Alarm)</span><span class="ic-badge">💧</span></div>
+            <div class="val" style="color:{'#F87171' if water_alarm_cnt else '#34D399'} !important;">{'ALARM ('+str(water_alarm_cnt)+')' if water_alarm_cnt else 'NORMAL'}</div>
+            <div class="sub">ออนไลน์ {sum(1 for v in iot_mgr.water_online.values() if v)}/5 จุดตรวจวัด</div>
+          </div>
+          <div class="glass-kpi">
+            <div class="top"><span class="lbl">ระบบอัคคีภัย & โซลาร์เซลล์</span><span class="ic-badge">☀️</span></div>
+            <div class="val">{('OFFLINE' if not iot_mgr.fire_device_online() else iot_mgr.fire_status)} · {soc_disp}</div>
+            <div class="sub">PV Input: {pv_disp}</div>
+          </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        st.markdown("#### ⚡ แผงควบคุมด่วน (Quick Hardware & System Controls)")
+        qa1, qa2, qa3, qa4, qa5 = st.columns(5)
+        if qa1.button("🔓 เปิดลิ้นชัก (OPEN)", type="primary", use_container_width=True,
+                      help="ช่วง 17:00–08:00 น. ต้องใส่รหัสผ่านแอดมิน"):
+            if request_servo_open("overview"):
+                st.toast("ส่งคำสั่ง UP ไปที่ esp8266/servo แล้ว", icon="🔓")
+                st.rerun()
+        if qa2.button("🔒 ล็อกลิ้นชัก (LOCK)", use_container_width=True):
+            iot_mgr.publish(cfg_iot["topic_servo_cmd"], "DOWN")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            st.toast("ส่งคำสั่ง DOWN ไปที่ esp8266/servo แล้ว", icon="🔒")
+            st.rerun()
+        if qa3.button("💧 เช็กสถานะปั๊มน้ำ", help="ส่งคำสั่ง CheckClients เพื่ออ่านสถานะปั๊มน้ำ", use_container_width=True):
+            iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            st.toast("ส่งคำสั่ง CheckClients แล้ว", icon="💧")
+            st.rerun()
+        if qa4.button("⚡ สั่ง Reset Relay ไฟไหม้", use_container_width=True):
+            iot_mgr.publish(cfg_iot["topic_fire_relay"], "reset")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            iot_mgr.handle_message(cfg_iot["topic_fire"], "RESET CLEAR")
+            st.toast("ส่งคำสั่ง reset ไปที่ nodemcu/control/relay แล้ว", icon="🚨")
+            st.rerun()
+        if qa5.button("☀️ รีเฟรชข้อมูลโซลาร์ (Google Sheets)", use_container_width=True):
+            load_solar_sheet.clear()
+            st.rerun()
+
+        st.markdown("---")
+        col_ov1, col_ov2 = st.columns([1.2, 1])
+        with col_ov1:
+            st.markdown("#### 💧 สถานะปั๊มน้ำและจุดตรวจจับน้ำท่วม (5 จุด)")
+            p_cols = st.columns(5)
+            p_labels = [("A", "อาคาร A"), ("B", "อาคาร B"), ("C", "อาคาร C"), ("D", "อาคาร D"), ("UNDERGROUND", "สระว่ายน้ำใต้ดิน")]
+            for idx, (pk, pname) in enumerate(p_labels):
+                st_val = iot_mgr.water_status.get(pk, "NORMAL")
+                on_val = iot_mgr.water_online.get(pk, True)
+                pill_c = "pill-off" if not on_val else ("pill-alarm" if st_val == "ALARM" else "pill-normal")
+                pill_t = "OFFLINE" if not on_val else st_val
+                p_cols[idx].markdown(
+                    f'<div class="iot-card water-status-card"><div class="hd">{pname}</div>'
+                    f'<div class="bd"><span class="pill {pill_c}">{pill_t}</span></div></div>',
+                    unsafe_allow_html=True
+                )
+
+            st.markdown("#### 🔥 สถานะโซนแจ้งเตือนอัคคีภัย (Fire Alarm Zones)")
+            f_cols = st.columns(4)
+            f_labels = [("A", "อาคาร A"), ("B", "อาคาร B"), ("C", "อาคาร C"), ("D", "อาคาร D")]
+            for idx, (fk, fname) in enumerate(f_labels):
+                fst = iot_mgr.fire_zones.get(fk, "NORMAL")
+                fc = "pill-alarm" if fst == "ALERT" else "pill-normal"
+                f_cols[idx].markdown(
+                    f'<div class="iot-card">'
+                    f'<div class="bd"><span class="nm">{fname}</span>'
+                    f'<span class="pill {fc}">{fst}</span></div></div>',
+                    unsafe_allow_html=True
+                )
+
+        with col_ov2:
+            st.markdown("#### 📋 สรุปรายการอุปกรณ์ที่ต้องดูแล")
+            if abn_cnt:
+                with st.expander(f"❌ {abn_title} ({abn_cnt} รายการ)", expanded=True):
+                    st.dataframe(abnormal_items[['name', 'category', 'status', 'quantity']], hide_index=True, use_container_width=True)
+            else:
+                st.success("✅ อุปกรณ์ทุกชิ้นอยู่ในสภาพปกติ")
+
+            if low_cnt:
+                with st.expander(f"⚠️ อุปกรณ์ทั่วไปเหลือน้อยกว่าเกณฑ์ ({low_cnt} รายการ)", expanded=False):
+                    low_stock_display = low_stock_items[['name', 'category', 'quantity']].rename(columns={
+                        'name': 'ชื่ออุปกรณ์', 'category': 'หมวดหมู่', 'quantity': 'จำนวน'
+                    })
+                    st.dataframe(low_stock_display, hide_index=True, use_container_width=True)
+            else:
+                st.success("✅ อุปกรณ์ทั่วไปมีจำนวนเพียงพอทุกรายการ")
+
+            # แจ้งเตือนรายการที่ถูกปรับลดจำนวนใน 7 วันล่าสุด (ไม่มีการปรับลดเลย = ไม่แสดง)
+            admin_reduced_rows = get_recent_reductions_cached(7)
+            if admin_reduced_rows:
+                with st.expander(f"📉 มีการปรับลดจำนวนอุปกรณ์ใน 7 วันล่าสุด ({len(admin_reduced_rows)} รายการ)", expanded=False):
+                    st.dataframe(pd.DataFrame(admin_reduced_rows), hide_index=True, use_container_width=True)
+
+            if borrowed_cnt:
+                with st.expander(f"📤 อุปกรณ์ที่กำลังถูกยืม ({borrowed_cnt} รายการ)", expanded=False):
+                    st.dataframe(pd.DataFrame([{
+                        "อุปกรณ์": item_name_map.get(t["item_id"], "Unknown"),
+                        "จำนวน": t.get("quantity", 1),
+                        "ผู้ยืม": t.get("borrower_name"),
+                        "วันที่ยืม": t.get("borrow_date"),
+                    } for t in active_borrows]), hide_index=True, use_container_width=True)
+
+    # -----------------------------------------------------------------
+    # MODULE 2: INVENTORY, INSPECTIONS, REQUISITIONS & BORROW/RETURN
+    # -----------------------------------------------------------------
+    elif selected_admin_module.startswith("🛠️ 2."):
+        admin_inv_tabs = st.tabs([
+            "📋 2.1 จัดการอุปกรณ์ทั้งหมด",
+            "🧑‍🔧 2.2 ตรวจเช็ค/ปรับสต็อกโดยตรง",
+            "📊 2.3 รายงานการตรวจเช็ค",
+            "📥 2.4 อนุมัติคำขอเพิ่มอุปกรณ์",
+            "🔄 2.5 ยืม-คืน เครื่องมือ-อุปกรณ์",
+            "🔧 2.6 อุปกรณ์ชำรุด"
+        ])
+
+        with admin_inv_tabs[0]:
+            tab_list, tab_add_edit, tab_excel_import = st.tabs(["🔍 ดูและแก้ไขด่วนในตาราง", "➕ เพิ่ม/แก้ไขอุปกรณ์", "📥 นำเข้า/รีเซ็ตข้อมูลตั้งต้น"])
+
+            with tab_list:
+                c_f1, c_f2, c_f3 = st.columns([2, 1, 1])
+                search_kw = c_f1.text_input("🔍 ค้นหาชื่ออุปกรณ์...", placeholder="พิมพ์ชื่ออุปกรณ์เพื่อค้นหา")
+                cat_filter = c_f2.selectbox("กรองตามหมวดหลัก", ["ทั้งหมด", "อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"])
+                status_filter = c_f3.selectbox("กรองตามสถานะ", ["ทั้งหมด", "ปกติ", "ชำรุด", "สูญหาย", "ยืม", "อุปกรณ์หมด"])
+
+                filtered_df = items_df.copy()
+                if not filtered_df.empty:
+                    if search_kw.strip():
+                        filtered_df = filtered_df[filtered_df['name'].str.contains(search_kw.strip(), case=False, na=False)]
+                    if cat_filter != "ทั้งหมด":
+                        filtered_df = filtered_df[filtered_df['category'] == cat_filter]
+                    if status_filter != "ทั้งหมด":
+                        filtered_df = filtered_df[filtered_df['status'] == status_filter]
+
+                st.caption(f"แสดงรายการอุปกรณ์ทั้งหมด {len(filtered_df)} จาก {len(items_df)} รายการ (💡 คลิกเลือกแถวในตารางเพื่อเปิดหน้าต่างแก้ไขทันที)")
+
+                cols_show = ['id', 'name', 'category', 'subcategory', 'quantity', 'status', 'alert_zero', 'note']
+                show_df = filtered_df[cols_show].copy() if not filtered_df.empty else pd.DataFrame(columns=cols_show)
+                if not show_df.empty:
+                    show_df['alert_zero'] = show_df['alert_zero'].astype(bool)
+
+                table_event = st.dataframe(
+                    show_df, use_container_width=True, hide_index=True, height=360,
+                    on_select="rerun", selection_mode="single-row",
+                    key=f"items_tbl_{st.session_state.get('items_tbl_ver', 0)}",
+                    column_config={
+                        "id": st.column_config.NumberColumn("รหัส", width="small"),
+                        "name": st.column_config.TextColumn("ชื่ออุปกรณ์", width="large"),
+                        "category": "หมวดหมู่หลัก", "subcategory": "หมวดย่อย",
+                        "quantity": st.column_config.NumberColumn("จำนวน", format="%d", width="small"),
+                        "status": "สถานะ",
+                        "alert_zero": st.column_config.CheckboxColumn("เตือนที่ 0", width="small"),
+                        "note": "หมายเหตุ",
+                    }
+                )
+
+                selected_rows = table_event.get("selection", {}).get("rows", [])
+                if selected_rows and selected_rows[0] < len(filtered_df):
+                    st.session_state.quick_edit_id = int(filtered_df.iloc[selected_rows[0]]['id'])
+
+                if st.session_state.get("quick_edit_id"):
+                    qe_id = st.session_state.quick_edit_id
+                    qe_row = db.items.find_one({"id": qe_id}, {"_id": 0, "image": 0})
+                    if qe_row:
                         st.markdown("---")
-            else:
-                st.info("ไม่มีคำขอเพิ่มอุปกรณ์ที่รอการอนุมัติในขณะนี้")
-                
-        with sub_req_history:
-            st.markdown("#### 📜 ประวัติการอนุมัติคำขอเพิ่มอุปกรณ์")
-            req_history = run_query("""
-                SELECT r.id as 'รหัส', r.tech_name as 'ผู้ขอ', i.name as 'ชื่ออุปกรณ์', r.quantity as 'จำนวนที่ขอ', 
-                       r.note as 'หมายเหตุ', r.request_date as 'วันที่ขอ', r.approval_date as 'วันที่อนุมัติ', r.status as 'สถานะ'
-                FROM requisition_requests r JOIN items i ON r.item_id = i.id
-                WHERE r.status != 'รออนุมัติ' ORDER BY r.id DESC
-            """)
-            if not req_history.empty:
-                st.dataframe(req_history, use_container_width=True, hide_index=True)
-            else:
-                st.info("ยังไม่มีประวัติการอนุมัติคำขอ")
+                        with st.expander(f"📌 แก้ไขข้อมูลอุปกรณ์: #{qe_row['id']} - {qe_row['name']}", expanded=True):
+                            with st.form(f"quick_edit_form_{qe_id}"):
+                                qe_name = st.text_input("ชื่ออุปกรณ์", value=qe_row['name'])
+                                qe_category = st.selectbox("หมวดหมู่หลัก", ["อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"], index=0 if qe_row['category'] == "อุปกรณ์ช่าง" else 1)
+                                if qe_category == "อุปกรณ์ช่าง":
+                                    sub_idx = 0 if qe_row.get('subcategory') == "เครื่องมือช่าง" else 1
+                                    qe_subcat = st.selectbox("หมวดหมู่ย่อย", ["เครื่องมือช่าง", "อุปกรณ์ช่างทั่วไป"], index=sub_idx)
+                                else:
+                                    qe_subcat = "เคมีภัณฑ์"
+                                    st.info("📌 หมวดหมู่ย่อยถูกกำหนดเป็น: **เคมีภัณฑ์** โดยอัตโนมัติ")
 
-    with admin_menu[3]:
-        render_borrow_return_system()
+                                qe_quantity = st.number_input("จำนวน", min_value=0, value=int(qe_row['quantity']))
+                                status_list = ["ปกติ", "ชำรุด", "สูญหาย", "ยืม", "อุปกรณ์หมด"]
+                                qe_status = st.selectbox("สถานะ", status_list, index=status_list.index(qe_row['status']) if qe_row['status'] in status_list else 0)
+                                qe_alert_zero = st.checkbox("🔔 แจ้งเตือนเมื่อจำนวนเหลือ 0", value=bool(qe_row.get('alert_zero', 0)))
+                                qe_note = st.text_area("หมายเหตุ", value=nz(qe_row.get('note')))
 
-    with admin_menu[4]:
-        st.subheader("⚙️ ตั้งค่าระบบและบัญชีช่าง")
+                                cur_img = get_item_image(qe_id)
+                                if cur_img:
+                                    st.image(cur_img, width=150, caption="รูปภาพปัจจุบัน")
+                                qe_file = st.file_uploader("เปลี่ยนรูปภาพใหม่ (ถ้ามี)", type=["jpg", "jpeg", "png"], key=f"qe_file_{qe_id}")
 
-        st.markdown("#### 💬 ตั้งค่าการแจ้งสถานะเข้า LINE กลุ่ม")
-        saved_line_token = run_query("SELECT value FROM settings WHERE key='line_channel_access_token'")
-        saved_line_group = run_query("SELECT value FROM settings WHERE key='line_group_id'")
-        with st.form("line_group_settings"):
-            line_token = st.text_input("LINE Messaging API channel access token", value=saved_line_token.iloc[0]['value'] if not saved_line_token.empty else "", type="password")
-            line_group = st.text_input("LINE group ID", value=saved_line_group.iloc[0]['value'] if not saved_line_group.empty else "")
-            if st.form_submit_button("บันทึกการตั้งค่า LINE"):
-                run_query("INSERT OR REPLACE INTO settings (key,value) VALUES ('line_channel_access_token',?)", (line_token.strip(),), is_select=False)
-                run_query("INSERT OR REPLACE INTO settings (key,value) VALUES ('line_group_id',?)", (line_group.strip(),), is_select=False)
-                st.success("บันทึกการตั้งค่า LINE แล้ว")
-                st.rerun()
-        st.caption("ต้องเชิญ LINE Official Account เข้า group และกรอก channel access token กับ group ID")
-        st.markdown("---")
-        
-        st.markdown("#### ⚠️ ตั้งค่าเกณฑ์แจ้งเตือนอุปกรณ์ทั่วไปใกล้หมด")
-        with st.form("low_stock_setting_form"):
-            new_threshold = st.number_input("แจ้งเตือนเมื่อจำนวนน้อยกว่าหรือเท่ากับ (ชิ้น)", min_value=0, value=low_stock_limit)
-            if st.form_submit_button("บันทึกค่าเกณฑ์การแจ้งเตือน"):
-                run_query("INSERT OR REPLACE INTO settings (key, value) VALUES ('low_stock_threshold', ?)", (str(new_threshold),), is_select=False)
-                st.success("บันทึกค่าการแจ้งเตือนสำเร็จ!")
-                st.rerun()
-                
-        st.markdown("---")
-        
-        st.markdown("#### 🔄 ตั้งค่าและเพิ่มโควต้าการตรวจเช็คประจำวัน (นับรวมทุกคน)")
-        q_setting = run_query("SELECT value FROM settings WHERE key='global_daily_quota'")
-        current_base_quota = int(q_setting.iloc[0]['value']) if not q_setting.empty else 3
-        
-        with st.form("global_quota_form"):
-            new_base_quota = st.number_input("กำหนดโควต้ารอบตรวจมาตรฐานต่อวัน (รอบ)", min_value=1, value=current_base_quota)
-            reset_date = st.date_input("เลือกวันที่ต้องการเพิ่มรอบตรวจพิเศษ", value=datetime.now().date())
-            date_str = reset_date.strftime("%Y-%m-%d")
-            
-            extra_df = run_query("SELECT value FROM settings WHERE key=?", (f"extra_quota_{date_str}",))
-            current_extra = int(extra_df.iloc[0]['value']) if not extra_df.empty else 0
-            
-            add_more_quota = st.number_input("ระบุจำนวนรอบที่ต้องการเพิ่มให้ตรวจอีกสำหรับวันนี้ (รอบพิเศษ)", min_value=0, value=current_extra)
-            
-            if st.form_submit_button("บันทึกการตั้งค่าโควต้า"):
-                run_query("INSERT OR REPLACE INTO settings (key, value) VALUES ('global_daily_quota', ?)", (str(new_base_quota),), is_select=False)
-                run_query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (f"extra_quota_{date_str}", str(add_more_quota)), is_select=False)
-                st.success("บันทึกการตั้งค่าโควต้าเรียบร้อยแล้ว!")
-                st.rerun()
-                
-        st.markdown("---")
-        
-        st.markdown("#### 🛠️ จัดการบัญชีช่าง (สร้าง / แก้ไข / ลบ)")
-        
-        st.markdown("**📋 รายชื่อบัญชีช่างทั้งหมดในระบบ**")
-        all_techs_df = run_query("SELECT id as 'รหัส', username as 'ชื่อผู้ใช้งาน (Username)' FROM tech_users")
-        st.dataframe(all_techs_df, use_container_width=True, hide_index=True)
-        st.markdown("---")
+                                col_qe1, col_qe2, col_qe3 = st.columns([1, 1, 2])
+                                if col_qe1.form_submit_button("💾 บันทึกการแก้ไข", type="primary"):
+                                    upd = {"name": qe_name, "category": qe_category, "subcategory": qe_subcat,
+                                           "quantity": qe_quantity, "orig_quantity": qe_quantity, "status": qe_status,
+                                           "alert_zero": 1 if qe_alert_zero else 0, "note": qe_note}
+                                    if qe_file is not None:
+                                        upd["image"] = compress_image_to_base64(qe_file)
+                                    saved = db.items.update_one(
+                                        {"id": qe_id, "name": qe_row.get("name"), "quantity": qe_row.get("quantity"), "status": qe_row.get("status")},
+                                        {"$set": upd},
+                                    )
+                                    if saved.matched_count:
+                                        log_audit("ITEM_UPDATE", qe_id, {"name": qe_row.get("name"), "quantity": qe_row.get("quantity"), "status": qe_row.get("status")}, {"name": qe_name, "quantity": qe_quantity, "status": qe_status})
+                                        refresh_items(images=qe_file is not None)
+                                        close_quick_edit()
+                                        done("อัปเดตข้อมูลสำเร็จ!")
+                                    else:
+                                        st.warning("ข้อมูลอุปกรณ์ถูกแก้โดยผู้ใช้อื่นแล้ว กรุณาปิดหน้าต่างแล้วเปิดใหม่ก่อนบันทึก")
+                                if col_qe2.form_submit_button("🗑️ ลบอุปกรณ์นี้", type="secondary"):
+                                    deleted = db.items.delete_one({"id": qe_id, "name": qe_row.get("name"), "quantity": qe_row.get("quantity"), "status": qe_row.get("status")})
+                                    if deleted.deleted_count:
+                                        log_audit("ITEM_DELETE", qe_id, {"name": qe_row.get("name"), "quantity": qe_row.get("quantity"), "status": qe_row.get("status")})
+                                        refresh_items(images=True)
+                                        close_quick_edit()
+                                        done("ลบเรียบร้อยแล้ว!")
+                                    else:
+                                        st.warning("ข้อมูลอุปกรณ์ถูกแก้โดยผู้ใช้อื่นแล้ว จึงไม่ได้ลบ กรุณารีเฟรชรายการ")
+                                if col_qe3.form_submit_button("❌ ปิดหน้าต่าง"):
+                                    close_quick_edit()
+                                    st.rerun()
 
-        col_t1, col_t2 = st.columns(2)
-        with col_t1:
-            st.markdown("**➕ เพิ่มบัญชีช่างใหม่**")
-            with st.form("add_tech_form", clear_on_submit=True):
-                new_t_user = st.text_input("Username ช่าง")
-                new_t_pass = st.text_input("Password ช่าง", type="password")
-                if st.form_submit_button("สร้างบัญชีช่าง"):
-                    if new_t_user.strip() and new_t_pass.strip():
-                        try:
-                            run_query("INSERT INTO tech_users (username, password) VALUES (?, ?)", (new_t_user, new_t_pass), is_select=False)
-                            st.success(f"สร้างบัญชีช่าง '{new_t_user}' สำเร็จ!")
-                            st.rerun()
-                        except:
-                            st.error("Username นี้มีอยู่ในระบบแล้ว")
-                    else:
-                        st.error("กรุณากรอกข้อมูลให้ครบถ้วน")
-                        
-        with col_t2:
-            st.markdown("**✏️ แก้ไข / ลบบัญชีช่าง**")
-            tech_list_df = run_query("SELECT * FROM tech_users")
-            if not tech_list_df.empty:
-                selected_tech_id = st.selectbox("เลือกบัญชีช่าง", tech_list_df['id'].astype(str) + " - " + tech_list_df['username'])
-                if selected_tech_id:
-                    t_id_int = int(selected_tech_id.split(" - ")[0])
-                    t_row = tech_list_df[tech_list_df['id'] == t_id_int].iloc[0]
-                    with st.form(f"edit_tech_{t_id_int}"):
-                        edit_u = st.text_input("Username", value=t_row['username'])
-                        edit_p = st.text_input("Password ใหม่", value=t_row['password'])
-                        col_tu1, col_tu2 = st.columns(2)
-                        if col_tu1.form_submit_button("บันทึกการแก้ไข"):
-                            run_query("UPDATE tech_users SET username=?, password=? WHERE id=?", (edit_u, edit_p, t_id_int), is_select=False)
-                            st.success("อัปเดตบัญชีช่างสำเร็จ!")
-                            st.rerun()
-                        if col_tu2.form_submit_button("ลบบัญชีนี้"):
-                            if len(tech_list_df) <= 1:
-                                st.error("ต้องเหลือบัญชีช่างไว้อย่างน้อย 1 บัญชี")
+            with tab_add_edit:
+                sub_a, sub_e, sub_bulk = st.tabs(["➕ เพิ่มอุปกรณ์ใหม่", "✏️ แก้ไข/ลบ รายการ", "🖼️ อัปโหลดรูปภาพแบบกลุ่ม"])
+                with sub_a:
+                    with st.form("add_item_form_new", clear_on_submit=True):
+                        name = st.text_input("ชื่ออุปกรณ์ *")
+                        category = st.selectbox("หมวดหมู่หลัก *", ["อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"])
+                        if category == "อุปกรณ์ช่าง":
+                            subcategory = st.selectbox("หมวดหมู่ย่อย *", ["เครื่องมือช่าง", "อุปกรณ์ช่างทั่วไป"])
+                        else:
+                            subcategory = "เคมีภัณฑ์"
+                            st.info("📌 หมวดหมู่ย่อยถูกกำหนดเป็น: **เคมีภัณฑ์** โดยอัตโนมัติ")
+
+                        quantity = st.number_input("จำนวน (ชิ้น)", min_value=1, value=1)
+                        status = st.selectbox("สภาพเริ่มต้น", ["ปกติ", "ชำรุด", "สูญหาย", "อุปกรณ์หมด"])
+                        alert_zero = st.checkbox("🔔 แจ้งเตือนเมื่อจำนวนเหลือ 0")
+                        note = st.text_area("หมายเหตุ")
+                        uploaded_file = st.file_uploader("อัปโหลดรูปภาพอุปกรณ์", type=["jpg", "jpeg", "png"])
+
+                        if st.form_submit_button("บันทึกอุปกรณ์ใหม่", type="primary"):
+                            if name.strip():
+                                new_id = get_next_sequence("items_id")
+                                db.items.insert_one({
+                                    "id": new_id, "name": name, "category": category, "subcategory": subcategory,
+                                    "quantity": quantity, "orig_quantity": quantity, "status": status,
+                                    "alert_zero": 1 if alert_zero else 0, "note": note,
+                                    "image": compress_image_to_base64(uploaded_file)
+                                })
+                                log_audit("ITEM_CREATE", new_id, after={"name": name, "category": category, "quantity": int(quantity), "status": status})
+                                refresh_items(images=uploaded_file is not None)
+                                done("เพิ่มอุปกรณ์สำเร็จ!")
                             else:
-                                run_query("DELETE FROM tech_users WHERE id=?", (t_id_int,), is_select=False)
-                                st.success("ลบบัญชีช่างเรียบร้อยแล้ว!")
-                                st.rerun()
+                                st.error("กรุณากรอกชื่ออุปกรณ์")
 
-elif st.session_state.role == "ช่างทั่วไป":
-    # ------------------ จอสำหรับช่าง (Technician UI) ------------------
-    st.subheader("📋 หน้าต่างปฏิบัติงานช่างทั่วไป")
-    
-    tech_main_tab = st.tabs(["📋 ตรวจสอบสภาพอุปกรณ์", "📦 ส่งคำขอเพิ่มอุปกรณ์เข้าคลัง", "🔄 ระบบยืม-คืน อุปกรณ์"])
-    
-    with tech_main_tab[2]:
+                with sub_e:
+                    if not items_df.empty:
+                        selected_item_id = st.selectbox("เลือกอุปกรณ์ที่ต้องการแก้ไข", items_df['id'].astype(str) + " - " + items_df['name'])
+                        if selected_item_id:
+                            item_id_int = int(selected_item_id.split(" - ")[0])
+                            current_item = items_df[items_df['id'] == item_id_int].iloc[0]
+                            with st.form(f"edit_form_{item_id_int}"):
+                                e_name = st.text_input("ชื่ออุปกรณ์", value=current_item['name'])
+                                e_category = st.selectbox("หมวดหมู่หลัก", ["อุปกรณ์ช่าง", "อุปกรณ์สระว่ายน้ำ"], index=0 if current_item['category'] == "อุปกรณ์ช่าง" else 1)
+                                if e_category == "อุปกรณ์ช่าง":
+                                    sub_idx = 0 if current_item['subcategory'] == "เครื่องมือช่าง" else 1
+                                    e_subcat = st.selectbox("หมวดหมู่ย่อย", ["เครื่องมือช่าง", "อุปกรณ์ช่างทั่วไป"], index=sub_idx)
+                                else:
+                                    e_subcat = "เคมีภัณฑ์"
+                                e_quantity = st.number_input("จำนวน", min_value=0, value=int(current_item['quantity']))
+                                status_list = ["ปกติ", "ชำรุด", "สูญหาย", "ยืม", "อุปกรณ์หมด"]
+                                e_status = st.selectbox("สถานะ", status_list, index=status_list.index(current_item['status']) if current_item['status'] in status_list else 0)
+                                e_alert_zero = st.checkbox("🔔 แจ้งเตือนเมื่อจำนวนเหลือ 0", value=bool(current_item.get('alert_zero', 0)))
+                                e_note = st.text_area("หมายเหตุ", value=nz(current_item['note']))
+                                cur_img = get_item_image(item_id_int)
+                                if cur_img:
+                                    st.image(cur_img, width=150, caption="รูปภาพปัจจุบัน")
+                                e_file = st.file_uploader("เปลี่ยนรูปภาพใหม่ (ถ้ามี)", type=["jpg", "jpeg", "png"], key=f"file_{item_id_int}")
+
+                                col_e1, col_e2 = st.columns(2)
+                                if col_e1.form_submit_button("บันทึกการแก้ไข", type="primary"):
+                                    upd = {"name": e_name, "category": e_category, "subcategory": e_subcat,
+                                           "quantity": e_quantity, "orig_quantity": e_quantity, "status": e_status,
+                                           "alert_zero": 1 if e_alert_zero else 0, "note": e_note}
+                                    if e_file is not None:
+                                        upd["image"] = compress_image_to_base64(e_file)
+                                    saved = db.items.update_one(
+                                        {"id": item_id_int, "name": current_item["name"], "quantity": int(current_item["quantity"]), "status": current_item["status"]},
+                                        {"$set": upd},
+                                    )
+                                    if saved.matched_count:
+                                        log_audit("ITEM_UPDATE", item_id_int, {"name": current_item["name"], "quantity": int(current_item["quantity"]), "status": current_item["status"]}, {"name": e_name, "quantity": int(e_quantity), "status": e_status})
+                                        refresh_items(images=e_file is not None)
+                                        done("อัปเดตข้อมูลสำเร็จ!")
+                                    else:
+                                        st.warning("ข้อมูลอุปกรณ์ถูกแก้โดยผู้ใช้อื่นแล้ว กรุณารีเฟรชรายการก่อนบันทึก")
+                                if col_e2.form_submit_button("ลบอุปกรณ์นี้", type="secondary"):
+                                    deleted = db.items.delete_one({"id": item_id_int, "name": current_item["name"], "quantity": int(current_item["quantity"]), "status": current_item["status"]})
+                                    if deleted.deleted_count:
+                                        log_audit("ITEM_DELETE", item_id_int, {"name": current_item["name"], "quantity": int(current_item["quantity"]), "status": current_item["status"]})
+                                        refresh_items(images=True)
+                                        done("ลบเรียบร้อยแล้ว!")
+                                    else:
+                                        st.warning("ข้อมูลอุปกรณ์ถูกแก้โดยผู้ใช้อื่นแล้ว จึงไม่ได้ลบ กรุณารีเฟรชรายการ")
+
+                with sub_bulk:
+                    st.markdown("### 📁 อัปโหลดรูปภาพอุปกรณ์แบบกลุ่ม (ตามชื่อไฟล์รหัสอุปกรณ์ เช่น `1.jpg`, `2.png`)")
+                    bulk_files = st.file_uploader("เลือกไฟล์รูปภาพทั้งหมด", type=["jpg", "jpeg", "png"], accept_multiple_files=True, key="bulk_img_files")
+                    if bulk_files:
+                        if st.button("🚀 ยืนยันจับคู่และอัปโหลดรูปภาพเข้าระบบ", type="primary"):
+                            valid_ids = set(items_df['id'].tolist()) if not items_df.empty else set()
+                            ops = []
+                            with st.spinner("กำลังบีบอัดและอัปโหลดรูปภาพ..."):
+                                for img_f in bulk_files:
+                                    pure_name = img_f.name.rsplit('.', 1)[0]
+                                    if pure_name.isdigit() and int(pure_name) in valid_ids:
+                                        ops.append(pymongo.operations.UpdateOne(
+                                            {"id": int(pure_name)}, {"$set": {"image": compress_image_to_base64(img_f)}}))
+                                if ops:
+                                    db.items.bulk_write(ops, ordered=False)
+                            refresh_items(images=True)
+                            done(f"อัปเดตรูปภาพตามชื่อไฟล์สำเร็จทั้งหมด {len(ops)} รายการ!")
+
+            with tab_excel_import:
+                st.markdown("### ⚡ โหลดชุดข้อมูลตั้งต้นทั้งหมด (ลำดับใหม่)")
+                st.warning("การคลิกปุ่มนี้จะล้างข้อมูลอุปกรณ์เดิมและโหลดรายการตั้งต้น 79 รายการใหม่ทั้งหมด")
+                if st.button("🚀 รีเซ็ตและโหลดอุปกรณ์ทั้งหมดตามรายการตั้งต้น", type="primary"):
+                    db.items.delete_many({})
+                    db.items.insert_many(build_default_docs())
+                    db.counters.update_one({"_id": "items_id"}, {"$set": {"seq": len(DEFAULT_INITIAL_ITEMS)}}, upsert=True)
+                    refresh_items(images=True)
+                    done("นำเข้าอุปกรณ์และลำดับใหม่สำเร็จ!")
+
+        with admin_inv_tabs[1]:
+            st.markdown("#### 🧑‍🔧 ตรวจเช็คสภาพและปรับแก้จำนวนอุปกรณ์โดยแอดมิน")
+            adm_cat = st.radio("เลือกหมวดหมู่", ["🔧 หมวดอุปกรณ์ช่าง", "🏊 หมวดอุปกรณ์สระว่ายน้ำ"], horizontal=True, key="adm_insp_cat")
+            if adm_cat == "🔧 หมวดอุปกรณ์ช่าง":
+                tools_all_df = items_df[items_df['category'] == 'อุปกรณ์ช่าง'] if not items_df.empty else pd.DataFrame()
+                if not tools_all_df.empty:
+                    render_tool_inspection_list(tools_all_df)
+                    if st.button("💾 บันทึกการตรวจเช็ค/ปรับจำนวนอุปกรณ์ช่าง", type="primary", use_container_width=True):
+                        adm_reports, adm_err = {}, ""
+                        for _, row in tools_all_df.iterrows():
+                            rid = int(row['id'])
+                            if str(row.get('subcategory', '')) != "อุปกรณ์ช่างทั่วไป":
+                                rep_a, err_a = collect_tool_report(rid, row)
+                                adm_reports[rid] = rep_a
+                                if err_a and not adm_err:
+                                    adm_err = err_a
+                        if adm_err:
+                            st.error(adm_err)
+                        else:
+                            bulk_ops, summaries, adm_changes, alert_lines, defect_jobs = [], [], [], [], []
+                            for _, row in tools_all_df.iterrows():
+                                rid = int(row['id'])
+                                orig_q = int(row['orig_quantity'])
+                                cur_q = int(row['quantity'])
+                                item_name = row['name']
+                                if rid not in adm_reports:
+                                    new_q = int(st.session_state.get(f"gen_q_{rid}", row['quantity']))
+                                    bulk_ops.append(pymongo.operations.UpdateOne(
+                                        {"id": rid}, {"$set": {"quantity": new_q, "orig_quantity": new_q, "status": "ปกติ"}}
+                                    ))
+                                    if new_q != cur_q:
+                                        summaries.append(f"{item_name}: ปรับสต็อกเหลือ {new_q} ชิ้น")
+                                    if new_q < cur_q:
+                                        adm_changes.append({"item_id": rid, "name": item_name, "old_qty": cur_q, "new_qty": new_q, "reason": "ปรับสต็อก"})
+                                else:
+                                    ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(rid, item_name, "อุปกรณ์ช่าง", orig_q, cur_q, adm_reports[rid])
+                                    bulk_ops.extend(ops_i)
+                                    if summ_i: summaries.append(summ_i)
+                                    if chg_i: adm_changes.append(chg_i)
+                                    if alert_i: alert_lines.append(alert_i)
+                                    if job_i: defect_jobs.append(job_i)
+                            if bulk_ops:
+                                db.items.bulk_write(bulk_ops, ordered=False)
+                            insp_id = get_next_sequence("inspections_id")
+                            reporter = f"{st.session_state.username} (Admin)"
+                            store_defect_records(defect_jobs, reporter, insp_id)
+                            save_inspection_once({
+                                "id": insp_id,
+                                "tech_name": reporter,
+                                "category": "อุปกรณ์ช่าง",
+                                "inspection_date": get_now_str("%Y-%m-%d %H:%M:%S"),
+                                "session_num": 1,
+                                "details": "Admin Direct Update | " + (", ".join(summaries) if summaries else "ปกติทุกรายการ"),
+                                "changes": adm_changes,
+                                "photos": ""
+                            })
+                            line_note = send_inspection_alert("อุปกรณ์ช่าง", reporter, alert_lines)
+                            refresh_items()
+                            clear_inspection_cache()
+                            clear_inspection_widget_state()
+                            st.session_state.uploader_version += 1
+                            done("บันทึกการปรับแก้สถานะและจำนวนอุปกรณ์ช่างเรียบร้อยแล้ว!" + line_note)
+            else:
+                pool_all_df = items_df[items_df['category'] == 'อุปกรณ์สระว่ายน้ำ'] if not items_df.empty else pd.DataFrame()
+                if not pool_all_df.empty:
+                    render_pool_list(pool_all_df)
+                    if st.button("💾 บันทึกจำนวนอุปกรณ์สระว่ายน้ำ", type="primary", use_container_width=True):
+                        row_map = pool_all_df.set_index('id')
+                        adm_pool_reports, adm_pool_err = {}, ""
+                        for item_id in pool_all_df['id']:
+                            rid = int(item_id)
+                            if is_pool_tool_item(row_map.loc[rid, 'name']):
+                                rep_p, err_p = collect_tool_report(rid, row_map.loc[rid])
+                                adm_pool_reports[rid] = rep_p
+                                if err_p and not adm_pool_err:
+                                    adm_pool_err = err_p
+                        if adm_pool_err:
+                            st.error(adm_pool_err)
+                        else:
+                            bulk_pool_ops, pool_summaries, adm_pool_changes, alert_lines, defect_jobs = [], [], [], [], []
+                            for item_id in pool_all_df['id']:
+                                rid = int(item_id)
+                                name_i = row_map.loc[rid, 'name']
+                                old_q = int(row_map.loc[rid, 'quantity'])
+                                if rid in adm_pool_reports:
+                                    ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(
+                                        rid, name_i, "อุปกรณ์สระว่ายน้ำ", int(row_map.loc[rid, 'orig_quantity']), old_q, adm_pool_reports[rid])
+                                    bulk_pool_ops.extend(ops_i)
+                                    if summ_i: pool_summaries.append(summ_i)
+                                    if chg_i: adm_pool_changes.append(chg_i)
+                                    if alert_i: alert_lines.append(alert_i)
+                                    if job_i: defect_jobs.append(job_i)
+                                    continue
+                                q_val = int(st.session_state.get(f"pool_q_{rid}", old_q))
+                                if q_val != old_q:
+                                    bulk_pool_ops.append(pymongo.operations.UpdateOne({"id": rid}, {"$set": {"quantity": q_val, "orig_quantity": q_val}}))
+                                    pool_summaries.append(f"{name_i}: ปรับจาก {old_q} เหลือ {q_val}")
+                                    if q_val < old_q:
+                                        adm_pool_changes.append({"item_id": rid, "name": name_i, "old_qty": old_q, "new_qty": q_val, "reason": "ปรับจำนวน"})
+                            if bulk_pool_ops:
+                                db.items.bulk_write(bulk_pool_ops, ordered=False)
+                            insp_id = get_next_sequence("inspections_id")
+                            reporter = f"{st.session_state.username} (Admin)"
+                            store_defect_records(defect_jobs, reporter, insp_id)
+                            save_inspection_once({
+                                "id": insp_id,
+                                "tech_name": reporter,
+                                "category": "อุปกรณ์สระว่ายน้ำ",
+                                "inspection_date": get_now_str("%Y-%m-%d %H:%M:%S"),
+                                "session_num": 1,
+                                "details": "Admin Pool Update | " + (", ".join(pool_summaries) if pool_summaries else "ไม่มีการเปลี่ยนจำนวน"),
+                                "changes": adm_pool_changes,
+                                "photos": ""
+                            })
+                            line_note = send_inspection_alert("อุปกรณ์สระว่ายน้ำ", reporter, alert_lines)
+                            refresh_items()
+                            clear_inspection_cache()
+                            clear_inspection_widget_state()
+                            st.session_state.uploader_version += 1
+                            done("อัปเดตอุปกรณ์สระว่ายน้ำเรียบร้อยแล้ว!" + line_note)
+
+        with admin_inv_tabs[5]:
+            render_defective_registry(True, ctx_key="inv_tab26")
+
+        with admin_inv_tabs[2]:
+            st.subheader("📊 รายงานการตรวจเช็คสภาพอุปกรณ์")
+            report_type = st.radio("เลือกมุมมองรายงาน", ["รายวัน (Daily)", "รายสัปดาห์ (Weekly)", "รายเดือน (Monthly)", "รายปี (Yearly)", "ประวัติทั้งหมด"], horizontal=True)
+            inspections_df = pd.DataFrame(get_inspections_list())
+
+            if not inspections_df.empty:
+                inspections_df['inspection_date'] = pd.to_datetime(inspections_df['inspection_date'])
+                now_dt = get_now_th()
+                if report_type == "รายวัน (Daily)":
+                    target_date = st.date_input("เลือกวันที่", value=now_dt.date())
+                    filtered_insp = inspections_df[inspections_df['inspection_date'].dt.date == target_date]
+                elif report_type == "รายสัปดาห์ (Weekly)":
+                    # เลือกวันใดก็ได้ในสัปดาห์ แล้วคำนวณช่วง จันทร์-อาทิตย์ ให้อัตโนมัติ
+                    week_pick = st.date_input("เลือกวันใดก็ได้ในสัปดาห์ที่ต้องการ", value=now_dt.date(), key="rep_week_pick")
+                    week_start = week_pick - timedelta(days=week_pick.weekday())
+                    week_end = week_start + timedelta(days=6)
+                    st.caption(f"📅 ช่วงสัปดาห์: {week_start.strftime('%d/%m/%Y')} (จันทร์) – {week_end.strftime('%d/%m/%Y')} (อาทิตย์)")
+                    _insp_day = inspections_df['inspection_date'].dt.date
+                    filtered_insp = inspections_df[(_insp_day >= week_start) & (_insp_day <= week_end)]
+                elif report_type == "รายเดือน (Monthly)":
+                    col_m1, col_m2 = st.columns(2)
+                    selected_month = col_m1.selectbox("เดือน", list(range(1, 13)), index=now_dt.month - 1)
+                    selected_year = col_m2.number_input("ปี (ค.ศ.)", value=now_dt.year)
+                    filtered_insp = inspections_df[(inspections_df['inspection_date'].dt.month == selected_month) & (inspections_df['inspection_date'].dt.year == selected_year)]
+                elif report_type == "รายปี (Yearly)":
+                    selected_year = st.number_input("ปี ค.ศ.", value=now_dt.year)
+                    filtered_insp = inspections_df[inspections_df['inspection_date'].dt.year == selected_year]
+                else:
+                    filtered_insp = inspections_df
+
+                display_insp = filtered_insp.copy()
+                display_insp['tech_display_name'] = display_insp['tech_name'].map(lambda n: get_display_name(str(n)[:-8]) + ' (Admin)' if str(n).endswith(' (Admin)') else get_display_name(n))
+                st.dataframe(
+                    display_insp[['id', 'tech_display_name', 'category', 'inspection_date', 'session_num', 'details']],
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        "id": st.column_config.NumberColumn("รหัส", width="small"),
+                        "tech_display_name": "ผู้ตรวจ", "category": "หมวดหมู่",
+                        "inspection_date": st.column_config.DatetimeColumn("วันที่ตรวจ", format="DD/MM/YYYY HH:mm"),
+                        "session_num": st.column_config.NumberColumn("รอบ", width="small"),
+                        "details": st.column_config.TextColumn("รายละเอียด", width="large"),
+                    }
+                )
+
+                st.markdown("---")
+                st.markdown("#### 📸 ดูรายละเอียดและรูปถ่ายหน้างานของการตรวจเช็ค")
+                for _, row in display_insp.head(30).iterrows():
+                    date_str_show = row['inspection_date'].strftime("%Y-%m-%d %H:%M:%S")
+                    with st.expander(f"📌 {date_str_show} | ผู้ตรวจ: {row['tech_display_name']} | หมวด: {row['category']} (รอบที่ {row['session_num']})"):
+                        st.write(f"📝 **รายละเอียดการตรวจ:** {row['details']}")
+                        if st.checkbox("🖼️ โหลดรูปถ่าย", key=f"load_photos_{row['id']}"):
+                            photo_imgs = get_inspection_photos(int(row['id']))
+                            if photo_imgs:
+                                cols_p = st.columns(min(len(photo_imgs), 4))
+                                for idx, p_img in enumerate(photo_imgs):
+                                    cols_p[idx % 4].image(p_img, caption=f"รูปที่ {idx + 1}", use_container_width=True)
+                            else:
+                                st.info("*(ไม่ได้อัปโหลดรูปถ่ายรวม)*")
+            else:
+                st.info("ยังไม่มีประวัติการตรวจเช็คในระบบ")
+
+        with admin_inv_tabs[3]:
+            st.subheader("📥 จัดการคำขอเพิ่มอุปกรณ์เข้าคลัง")
+            sub_req_pending, sub_req_history = st.tabs(["📥 คำขอที่รออนุมัติ", "📜 ประวัติการอนุมัติคำขอ"])
+            with sub_req_pending:
+                current_qty_map = dict(zip(items_df['id'], items_df['quantity'])) if not items_df.empty else {}
+                if pending_reqs_all:
+                    for req in pending_reqs_all:
+                        item_name = item_name_map.get(req["item_id"], "Unknown")
+                        current_stock = current_qty_map.get(req["item_id"], 0)
+                        with st.container():
+                            st.write(f"🆔 **รหัสคำขอ:** #{req['id']} | 👤 **ผู้ขอเพิ่ม:** {get_display_name(req['tech_name'])} | 📅 **วันที่ขอ:** {req['request_date']}")
+                            st.write(f"📦 **อุปกรณ์:** {item_name} | **จำนวนที่ขอเพิ่ม:** +{req['quantity']} ชิ้น (คงเหลือปัจจุบัน: {current_stock})")
+                            st.write(f"📝 **หมายเหตุ/เหตุผล:** {req['note']}")
+                            col_app1, col_app2 = st.columns(2)
+                            if col_app1.button("✅ อนุมัติ (เพิ่มจำนวนเข้าคลัง)", key=f"approve_{req['id']}", type="primary"):
+                                try:
+                                    with db.client.start_session() as mongo_session:
+                                        with mongo_session.start_transaction():
+                                            res = db.requisition_requests.update_one(
+                                                {"id": req['id'], "status": "รออนุมัติ"},
+                                                {"$set": {"status": "อนุมัติ", "approval_date": get_now_str()}},
+                                                session=mongo_session,
+                                            )
+                                            if not res.modified_count:
+                                                raise ValueError("คำขอนี้ถูกดำเนินการไปแล้ว กรุณารีเฟรชรายการ")
+                                            stock_added = db.items.update_one(
+                                                {"id": req['item_id']},
+                                                {"$inc": {"quantity": int(req['quantity']), "orig_quantity": int(req['quantity'])}, "$set": {"status": "ปกติ"}},
+                                                session=mongo_session,
+                                            )
+                                            if not stock_added.matched_count:
+                                                raise ValueError("ไม่พบอุปกรณ์ในคลัง ระบบยกเลิกการอนุมัติแล้ว")
+                                    log_audit("REQUISITION_APPROVE", req["id"], before={"status": "รออนุมัติ", "quantity": current_stock}, after={"status": "อนุมัติ", "quantity": current_stock + int(req["quantity"])})
+                                    refresh_items()
+                                    clear_req_cache()
+                                    done(f"อนุมัติคำขอ #{req['id']} เรียบร้อยแล้ว")
+                                except ValueError as e:
+                                    st.warning(str(e))
+                                except Exception as e:
+                                    st.error(f"อนุมัติคำขอไม่สำเร็จ ระบบยกเลิกการเปลี่ยนแปลงแล้ว: {e}")
+                            if col_app2.button("❌ ไม่อนุมัติ", key=f"reject_{req['id']}"):
+                                rejected = db.requisition_requests.update_one(
+                                    {"id": req['id'], "status": "รออนุมัติ"},
+                                    {"$set": {"status": "ไม่อนุมัติ", "approval_date": get_now_str()}})
+                                if rejected.modified_count:
+                                    log_audit("REQUISITION_REJECT", req["id"], before={"status": "รออนุมัติ"}, after={"status": "ไม่อนุมัติ"})
+                                    clear_req_cache()
+                                    done(f"ปฏิเสธคำขอ #{req['id']} เรียบร้อยแล้ว", icon="⚠️")
+                                else:
+                                    st.warning("คำขอนี้ถูกดำเนินการไปแล้ว กรุณารีเฟรชรายการ")
+                            st.markdown("---")
+                else:
+                    st.info("ไม่มีคำขอเพิ่มอุปกรณ์ที่รอการอนุมัติในขณะนี้")
+
+            with sub_req_history:
+                req_history_list = get_req_history()
+                if req_history_list:
+                    st.dataframe(pd.DataFrame([{
+                        "รหัส": r["id"], "ผู้ขอ": get_display_name(r.get("tech_name")),
+                        "ชื่ออุปกรณ์": item_name_map.get(r["item_id"], "Unknown"),
+                        "จำนวนที่ขอ": r.get("quantity"), "หมายเหตุ": r.get("note"),
+                        "วันที่ขอ": r.get("request_date"), "วันที่อนุมัติ": r.get("approval_date"),
+                        "สถานะ": r.get("status")
+                    } for r in req_history_list]), use_container_width=True, hide_index=True)
+                else:
+                    st.info("ยังไม่มีประวัติการอนุมัติคำขอ")
+
+        with admin_inv_tabs[4]:
+            render_borrow_return_system()
+
+    # -----------------------------------------------------------------
+    # MODULE 3: ESP8266 SMART DRAWER SERVO CONTROL
+    # -----------------------------------------------------------------
+    elif selected_admin_module.startswith("🔧 3."):
+        render_defective_registry(True, ctx_key="admin_menu")
+
+    elif selected_admin_module.startswith("🗄️ 4."):
+        st.subheader("🗄️ ระบบควบคุมลิ้นชักอัจฉริยะ (ESP8266 Servo Controller)")
+        st.caption(f"เชื่อมโยงกับบอร์ด ESP8266 (Pin D4 / GPIO2) · Command Topic: `{cfg_iot['topic_servo_cmd']}` · Status Topic: `{cfg_iot['topic_servo_status']}`")
+
+        # สถานะที่ใช้แสดงในตู้เซฟ: ถ้าเพิ่งสั่งงานและบอร์ดยังไม่ยืนยัน ให้เล่นอนิเมชั่นไปยังสถานะเป้าหมายก่อน
+        servo_cmd = st.session_state.get("servo_cmd")
+        if servo_cmd and (iot_mgr.servo_status == servo_cmd["target"] or time.time() - servo_cmd["ts"] > 45):
+            st.session_state.pop("servo_cmd", None)
+            servo_cmd = None
+        eff_state = servo_cmd["target"] if servo_cmd else iot_mgr.servo_status
+        prev_state = st.session_state.get("servo_view_prev", eff_state)
+
+        s_col1, s_col2 = st.columns([1.5, 1])
+        with s_col1:
+            show_html_frame(_vault_html(eff_state, prev_state, bool(servo_cmd)), 580)
+
+        with s_col2:
+            is_up = iot_mgr.servo_status == "UP"
+            st.markdown(f"""
+            <div class="glass-kpi" style="padding:1.35rem;">
+              <div class="top"><span class="lbl">CURRENT SERVO POSITION</span><span class="ic-badge">{'🔓' if is_up else '🔒'}</span></div>
+              <div class="val" style="font-size:1.7rem; color:{'#38BDF8' if is_up else '#34D399'} !important;">
+                {'OPEN (เปิด 0°)' if is_up else 'LOCK (ล็อก 180°)'}
+              </div>
+              <div class="sub">อัปเดตสถานะล่าสุด: {iot_mgr.servo_last_update}</div>
+            </div>
+            """, unsafe_allow_html=True)
+
+            if is_up and iot_mgr.servo_open_since:
+                _elapsed = int(time.time() - iot_mgr.servo_open_since)
+                _remain = max(0, SERVO_AUTO_LOCK_SECONDS - _elapsed)
+                st.warning(f"⏱️ ลิ้นชักเปิดค้างมาแล้ว {_elapsed // 60} นาที · จะล็อกอัตโนมัติในอีก {_remain // 60} นาที {_remain % 60} วินาที "
+                           f"(ครบ {SERVO_AUTO_LOCK_SECONDS // 60} นาที) · ตัวเลขอ้างอิงตอนโหลดหน้า รีเฟรชเพื่ออัปเดต")
+
+            b_up, b_down = st.columns(2)
+            if is_drawer_restricted():
+                st.caption("🌙 ช่วง 17:00–08:00 น. การเปิดลิ้นชักต้องใส่รหัสผ่านแอดมินทุกครั้ง")
+            if b_up.button("🔓 สั่งเปิดลิ้นชัก (OPEN)", type="primary", use_container_width=True):
+                if request_servo_open("drawer"):
+                    done("ส่งคำสั่ง OPEN (หมุนเซอร์โวไปที่ 0°) เรียบร้อยแล้ว!")
+
+            if b_down.button("🔒 สั่งล็อก/ปิดลิ้นชัก (LOCK)", use_container_width=True):
+                iot_mgr.publish(cfg_iot["topic_servo_cmd"], "DOWN")
+                log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+                db.iot_logs.insert_one({
+                    "datetime": get_now_str(), "system": "SERVO",
+                    "location": "Admin Remote", "status": "DOWN",
+                    "raw": f"Admin {st.session_state.username} sent DOWN"
+                })
+                st.session_state["servo_cmd"] = {"target": "DOWN", "ts": time.time()}
+                done("ส่งคำสั่ง LOCK (หมุนเซอร์โวไปที่ 180°) เรียบร้อยแล้ว!")
+
+            st.caption("💡 กดสั่งงานแล้วตู้เซฟจะเล่นลำดับ เซอร์โวหมุน → ปลดสลัก → ประตูเปิด/ปิด ทันที และขึ้น 'รอบอร์ดยืนยัน' จนกว่า ESP8266 ตอบกลับ (รีเฟรชหน้าเพื่อดูสถานะจริง)")
+
+        st.session_state["servo_view_prev"] = eff_state  # จำสถานะที่แสดงล่าสุด เพื่อเล่นอนิเมชั่นเฉพาะตอนสถานะเปลี่ยน
+
+        st.markdown("#### 📜 ประวัติการสั่งงานและสถานะตอบกลับจาก ESP8266")
+        servo_db_logs = list(db.iot_logs.find({"system": "SERVO"}, {"_id": 0}).sort("datetime", -1).limit(50))
+        if servo_db_logs:
+            st.dataframe(pd.DataFrame(servo_db_logs), use_container_width=True, hide_index=True)
+        else:
+            st.info("ยังไม่มีประวัติการสั่งเปิด-ปิดลิ้นชัก")
+
+    # -----------------------------------------------------------------
+    # MODULE 4: WATER LEVEL & PUMP ALARM
+    # -----------------------------------------------------------------
+    elif selected_admin_module.startswith("💧 5."):
+        st.subheader("💧 ระบบตรวจจับระดับน้ำและปั๊มน้ำ (Water Level & Pump Alarm System)")
+        st.caption(f"เชื่อมโยงกับ NodeMCU Server & จอ TFT · Topic: `{cfg_iot['topic_water']}` และ `Water alarm/status/#` พร้อมแจ้งเตือนเข้ากลุ่ม LINE OA")
+
+        p_cols = st.columns(5)
+        pump_meta = [
+            ("A", "Transferpump A", "อาคาร A ห้องปั๊มน้ำ"),
+            ("B", "Transferpump B", "อาคาร B ห้องปั๊มน้ำ"),
+            ("C", "Transferpump C", "อาคาร C ห้องปั๊มน้ำ"),
+            ("D", "Transferpump D", "อาคาร D ห้องปั๊มน้ำ"),
+            ("UNDERGROUND", "Pool Ug Pump", "ห้องปั๊มสระว่ายน้ำใต้ดิน"),
+        ]
+        for idx, (pk, title, desc) in enumerate(pump_meta):
+            st_val = iot_mgr.water_status.get(pk, "NORMAL")
+            on_val = iot_mgr.water_online.get(pk, True)
+            pill_c = "pill-off" if not on_val else ("pill-alarm" if st_val == "ALARM" else "pill-normal")
+            pill_t = "OFFLINE" if not on_val else st_val
+            p_cols[idx].markdown(
+                f'<div class="iot-card"><div class="hd">{title}</div>'
+                f'<div class="bd"><span class="nm">{desc}</span>'
+                f'<span class="pill {pill_c}">{pill_t}</span></div></div>',
+                unsafe_allow_html=True
+            )
+
+        w_act1, w_act2, w_act3 = st.columns([1.2, 1.2, 1.6])
+        if w_act1.button("📡 ส่งคำสั่ง CheckClients (ตรวจสอบสถานะออนไลน์)", type="primary", use_container_width=True):
+            iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            done("ส่งคำสั่ง CheckClients ไปยัง MQTT แล้ว")
+
+        with w_act2:
+            sim_pump = st.selectbox("จำลอง/ส่งสถานะปั๊ม", [
+                "TransferpumpA Normal", "TransferpumpA Alarm",
+                "TransferpumpB Normal", "TransferpumpB Alarm",
+                "TransferpumpC Normal", "TransferpumpC Alarm",
+                "TransferpumpD Normal", "TransferpumpD Alarm",
+                "Underground pump Normal", "Underground pump Alarm"
+            ])
+        if w_act3.button("🚀 ส่งสถานะเข้า MQTT & แจ้งเตือน LINE OA", use_container_width=True):
+            iot_mgr.publish(cfg_iot["topic_water"], sim_pump)
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            line_msg_map = {
+                "TransferpumpA Alarm": "Flood Alert⚠️ : อาคารA ห้องปั้มน้ำผิดปกติ❌",
+                "TransferpumpA Normal": "อาคารA ห้องปั้มน้ำสถานะ : ปกติ✅",
+                "TransferpumpB Alarm": "Flood Alert⚠️ : อาคารB ห้องปั้มน้ำผิดปกติ❌",
+                "TransferpumpB Normal": "อาคารB ห้องปั้มน้ำสถานะ : ปกติ✅",
+                "TransferpumpC Alarm": "Flood Alert⚠️ : อาคารC ห้องปั้มน้ำผิดปกติ❌",
+                "TransferpumpC Normal": "อาคารC ห้องปั้มน้ำสถานะ : ปกติ✅",
+                "TransferpumpD Alarm": "Flood Alert⚠️ : อาคารD ห้องปั้มน้ำผิดปกติ❌",
+                "TransferpumpD Normal": "อาคารD ห้องปั้มน้ำสถานะ : ปกติ✅",
+                "Underground pump Alarm": "Flood Alert⚠️ : ห้องปั้มสระว่ายน้ำใต้ดินผิดปกติ❌",
+                "Underground pump Normal": "ห้องปั้มสระว่ายน้ำใต้ดิน สถานะ : ปกติ✅",
+            }
+            ok_l, info_l = send_line_push(line_msg_map.get(sim_pump, sim_pump))
+            done(f"ส่ง MQTT '{sim_pump}' แล้ว (LINE Push: {info_l})")
+
+        st.markdown("---")
+        st.markdown("#### 📊 สถิติและประวัติการแจ้งเตือนระดับน้ำ (Water Alarm Incident Analytics)")
+        water_logs = list(db.iot_logs.find({"system": "WATER"}, {"_id": 0, "datetime": 1, "location": 1, "status": 1}).sort("datetime", -1).limit(5000))
+        w_df = pd.DataFrame(water_logs)
+
+        with st.expander("📂 นำเข้าไฟล์ `log.csv` จากการ์ด SD ของบอร์ด ESP32-TFT"):
+            up_w_csv = st.file_uploader("เลือกไฟล์ log.csv (คอลัมน์ DateTime, Location, Status)", type=["csv"], key="up_water_csv")
+            if up_w_csv is not None and st.button("📥 บันทึกข้อมูลจาก log.csv ลงฐานข้อมูล", key="btn_imp_w"):
+                csv_df = pd.read_csv(up_w_csv)
+                ins = []
+                for _, r in csv_df.iterrows():
+                    ins.append({
+                        "datetime": str(r.get("DateTime", get_now_str())),
+                        "system": "WATER",
+                        "location": str(r.get("Location", "A")).strip().upper(),
+                        "status": str(r.get("Status", "NORMAL")).strip().upper(),
+                        "raw": "Imported from SD log.csv"
+                    })
+                if ins:
+                    db.iot_logs.insert_many(ins)
+                done(f"นำเข้าข้อมูลประวัติระดับน้ำ {len(ins)} รายการสำเร็จ!")
+
+        render_alarm_dashboard("water", w_df)
+
+    # -----------------------------------------------------------------
+    # MODULE 5: FIRE ALARM & RELAY RESET
+    # -----------------------------------------------------------------
+    elif selected_admin_module.startswith("🚨 6."):
+        st.subheader("🚨 ระบบแจ้งเตือนอัคคีภัยและรีเซ็ตรีเลย์ (Fire Alarm & Remote Relay Control)")
+        st.caption(f"เชื่อมโยงกับบอร์ด ESP32 Fire Alarm (PCF8574 I2C 7 โมดูล `0x20-0x26`) · Alarm Topic: `{cfg_iot['topic_fire']}` · Relay Reset Topic: `{cfg_iot['topic_fire_relay']}`")
+
+        f_top1, f_top2 = st.columns([2, 1])
+        with f_top1:
+            is_alert = iot_mgr.fire_status == "ALERT"
+            st.markdown(f"""
+            <div class="glass-kpi" style="padding:1.2rem;">
+              <div class="top"><span class="lbl">MAIN FIRE ALARM STATUS</span><span class="ic-badge">🔥</span></div>
+              <div class="val" style="color:{'#F87171' if is_alert else '#34D399'} !important;">
+                {'🚨 FIRE ALERT! ตรวจพบสัญญาณเตือนภัย' if is_alert else '✅ NORMAL (CLEAR) สถานะปกติ'}
+              </div>
+              <div class="sub">ตำแหน่งล่าสุด: <b>{esc(iot_mgr.fire_location)}</b></div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        with f_top2:
+            st.markdown("#### ⚡ ควบคุมรีเลย์ตู้ไฟ (Remote Reset)")
+            if st.button("⚡ สั่ง RESET RELAY อาราม (MQTT 'reset')", type="primary", use_container_width=True):
+                iot_mgr.publish(cfg_iot["topic_fire_relay"], "reset")
+                log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+                iot_mgr.handle_message(cfg_iot["topic_fire"], "RESET CLEAR")
+                done("ส่งคำสั่ง 'reset' ไปยังหัวข้อ nodemcu/control/relay เรียบร้อยแล้ว!")
+
+            if st.button("🔔 ทดสอบส่งแจ้งเตือนสถานะปกติเข้า LINE OA", use_container_width=True):
+                ok_l, info_l = send_line_push("✅ ALARM CLEAR! สถานะปกติ (ทดสอบจากระบบ Admin Portal)")
+                done(f"ส่งข้อความเข้ากลุ่ม LINE แล้ว ({info_l})")
+
+        z_cols = st.columns(4)
+        z_items = [
+            ("A", "อาคาร A (ชั้น 1-8 โซน 1-3)"),
+            ("B", "อาคาร B (ชั้น 1-8 โซน 1-3)"),
+            ("C", "อาคาร C (ชั้น 1-8 โซน 1-3)"),
+            ("D", "อาคาร D (ชั้น 1-8 โซน 1-3)"),
+            ("CLUB", "สโมสร / Pavilion"),
+            ("LIBRARY", "ห้องสมุด (Library)"),
+            ("ST", "บันไดหนีไฟ (A/B/C/D-ST1,2)"),
+            ("UNKNOWN", "ไม่ระบุโซน (Unspecified)"),
+        ]
+        for idx, (zk, zlabel) in enumerate(z_items):
+            zst = iot_mgr.fire_zones.get(zk, "NORMAL")
+            zc = "pill-alarm" if zst == "ALERT" else "pill-normal"
+            z_cols[idx % 4].markdown(
+                f'<div class="iot-card" style="margin-bottom:0.6rem;"><div class="hd">{zk} ZONE</div>'
+                f'<div class="bd"><span class="nm" style="font-size:0.88rem;">{zlabel}</span>'
+                f'<span class="pill {zc}">{zst}</span></div></div>',
+                unsafe_allow_html=True
+            )
+
+        with st.expander("🧪 จำลองการเกิดเหตุเพลิงไหม้รายโซน (สำหรับทดสอบระบบและแจ้งเตือน LINE OA)"):
+            sim_c1, sim_c2, sim_c3 = st.columns([1.2, 1.2, 1])
+            sim_bldg = sim_c1.selectbox("เลือกอาคาร / สถานที่", [
+                "อาคาร A ชั้น 1 โซน 1", "อาคาร A ชั้น 4 โซน 2",
+                "อาคาร B ชั้น 2 โซน 1", "อาคาร C ชั้น 5 โซน 3",
+                "อาคาร D ชั้น 3 โซน 1", "สถานที่: สโมสร",
+                "สถานที่: ห้องสมุด", "สถานที่: A-ST1", "ตรวจพบสัญญาณอาราม (ไม่ระบุโซน)"
+            ])
+            send_to_line_too = sim_c2.checkbox("ส่งแจ้งเตือนเข้ากลุ่ม LINE OA ด้วย", value=False)
+            if sim_c3.button("🚨 ส่งสัญญาณทดสอบ Fire Alarm", type="primary", use_container_width=True):
+                alert_msg = f"🚨 ALARM ALERT!\n- {sim_bldg}"
+                iot_mgr.publish(cfg_iot["topic_fire"], alert_msg)
+                log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+                if send_to_line_too:
+                    send_line_push(alert_msg)
+                done(f"จำลองสัญญาณเตือนภัย: {sim_bldg}")
+
+        st.markdown("---")
+        st.markdown("#### 📊 สถิติและประวัติสัญญาณแจ้งเตือนอัคคีภัย (Fire Alarm Incident Analytics)")
+        fire_logs = list(db.iot_logs.find({"system": "FIRE"}, {"_id": 0, "datetime": 1, "location": 1, "status": 1}).sort("datetime", -1).limit(5000))
+        f_df = pd.DataFrame(fire_logs)
+
+        with st.expander("📂 นำเข้าไฟล์ `fire_log.csv` จากการ์ด SD"):
+            up_f_csv = st.file_uploader("เลือกไฟล์ fire_log.csv (คอลัมน์ DateTime, Location, Status)", type=["csv"], key="up_fire_csv")
+            if up_f_csv is not None and st.button("📥 บันทึกข้อมูลจาก fire_log.csv ลงฐานข้อมูล", key="btn_imp_f"):
+                csv_df = pd.read_csv(up_f_csv)
+                ins = []
+                for _, r in csv_df.iterrows():
+                    ins.append({
+                        "datetime": str(r.get("DateTime", get_now_str())),
+                        "system": "FIRE",
+                        "location": str(r.get("Location", "-")).strip(),
+                        "status": str(r.get("Status", "CLEAR")).strip().upper(),
+                        "raw": "Imported from SD fire_log.csv"
+                    })
+                if ins:
+                    db.iot_logs.insert_many(ins)
+                done(f"นำเข้าข้อมูลประวัติอัคคีภัย {len(ins)} รายการสำเร็จ!")
+
+        render_alarm_dashboard("fire", f_df)
+
+    # -----------------------------------------------------------------
+    # MODULE 6: SOLAR MONITOR (Google Sheets)
+    # -----------------------------------------------------------------
+    elif selected_admin_module.startswith("☀️ 7."):
+        st.subheader("☀️ ระบบมอนิเตอร์โซลาร์เซลล์ (ข้อมูลจาก Google Sheets)")
+        solar_df, solar_err = get_solar_sheet_df()  # ข้อมูลจากชีต Solar_Data_Log (ใช้ทั้งการ์ดด้านบนและแดชบอร์ดด้านล่าง)
+
+        if st.button("🔄 โหลดข้อมูลจากชีตใหม่", type="primary", key="solar_top_reload"):
+            load_solar_sheet.clear()
+            st.rerun()
+
+        def _fmt(v, nd=0, unit=""):
+            """จัดรูปแบบตัวเลขจากชีต: ช่องว่าง/NaN แสดงเป็น -"""
+            try:
+                if v is None or pd.isna(v):
+                    return "-"
+                return f"{float(v):.{nd}f}{unit}"
+            except (TypeError, ValueError):
+                return "-"
+
+        if solar_df is not None and not solar_df.empty:
+            _sl = solar_df.iloc[-1]
+            _age = solar_age_seconds(_sl["dt"].strftime("%Y-%m-%d %H:%M:%S"))
+            if _age is not None and _age > 900:
+                st.warning(f"⏱️ ข้อมูลล่าสุดในชีตเก่า ({fmt_age_th(_age)}ที่แล้ว · บันทึกเมื่อ {_sl['dt'].strftime('%d/%m/%Y %H:%M:%S')}) ตรวจสอบว่าอุปกรณ์บันทึกข้อมูลลงชีตอยู่")
+            else:
+                _temp_txt = f" · อุณหภูมิอินเวอร์เตอร์: **{_fmt(_sl.get('temp'), 1)} °C**" if "temp" in solar_df.columns else ""
+                st.info(f"📡 ข้อมูลล่าสุดในชีตเมื่อ: **{_sl['dt'].strftime('%d/%m/%Y %H:%M:%S')}**{_temp_txt}")
+            _status_txt = str(_sl.get("status", "-")) if "status" in solar_df.columns else "-"
+            _load_pct = _fmt(_sl.get("load_pct"), 1, "%") if "load_pct" in solar_df.columns else "-"
+            _grid_txt = _fmt(_sl.get("grid"), 0, " W") if "grid" in solar_df.columns else "-"
+            st.markdown(f"""
+            <div class="kpi-grid">
+              <div class="glass-kpi">
+                <div class="top"><span class="lbl">BATTERY (SOC & VOLTAGE)</span><span class="ic-badge">🔋</span></div>
+                <div class="val">{_fmt(_sl['soc'])}% <span style="font-size:1rem; color:#94A3B8;">({_fmt(_sl['vbat'], 1)} V)</span></div>
+                <div class="sub">สถานะแบตเตอรี่: <b>{esc(_status_txt)}</b></div>
+              </div>
+              <div class="glass-kpi">
+                <div class="top"><span class="lbl">SOLAR (PV INPUT)</span><span class="ic-badge">☀️</span></div>
+                <div class="val">{_fmt(_sl['pv'])} W</div>
+                <div class="sub">กระแส PV: <b>{_fmt(_sl['pvi'], 1)} A</b></div>
+              </div>
+              <div class="glass-kpi">
+                <div class="top"><span class="lbl">AC LOAD (OUTPUT)</span><span class="ic-badge">🏠</span></div>
+                <div class="val">{_fmt(_sl['load'])} W</div>
+                <div class="sub">สัดส่วนโหลดใช้งาน: <b>{_load_pct}</b></div>
+              </div>
+              <div class="glass-kpi">
+                <div class="top"><span class="lbl">GRID IN (AC INPUT)</span><span class="ic-badge">⚡</span></div>
+                <div class="val">{_grid_txt}</div>
+                <div class="sub">ข้อมูลจากแถวล่าสุดของชีต</div>
+              </div>
+            </div>
+            """, unsafe_allow_html=True)
+        else:
+            st.info("💡 ยังไม่มีข้อมูลจากชีต ตรวจสอบการตั้งค่าแหล่งข้อมูลด้านล่าง")
+
+        st.markdown("---")
+        st.markdown("#### ⚡ วิเคราะห์พลังงานโซลาร์เซลล์จาก Google Sheets (Solar_Data_Log)")
+        with st.expander("⚙️ แหล่งข้อมูล Google Sheets", expanded=False):
+            sh_c1, sh_c2, sh_c3 = st.columns([3, 1, 1.4])
+            solar_sheet_id = sh_c1.text_input("Sheet ID", value=SOLAR_SHEET_ID_DEFAULT, key="solar_sheet_id")
+            solar_gid = sh_c2.text_input("GID (แท็บ)", value=SOLAR_SHEET_GID_DEFAULT, key="solar_sheet_gid")
+            solar_date_order = sh_c3.selectbox("รูปแบบวันที่ในชีต", ["auto", "dmy", "mdy"], key="solar_date_order",
+                                               format_func=lambda v: {"auto": "อัตโนมัติ (เดาให้)", "dmy": "วัน/เดือน/ปี", "mdy": "เดือน/วัน/ปี"}[v])
+            if st.button("🔄 โหลดข้อมูลจากชีตใหม่", key="solar_sheet_reload"):
+                load_solar_sheet.clear()
+            solar_upload = st.file_uploader("หรืออัปโหลดไฟล์ CSV ที่ดาวน์โหลดจากชีตเอง (ใช้เมื่อดึงจากชีตตรงๆ ไม่ได้)", type=["csv"], key="solar_csv_upload")
+        if solar_df is None:
+            st.warning(f"⚠️ ดึงข้อมูลจากชีตไม่สำเร็จ: {solar_err}")
+        else:
+            render_solar_dashboard(solar_df)
+
+    # -----------------------------------------------------------------
+    # MODULE 7: SYSTEM SETTINGS, IOT CREDENTIALS & TECH ACCOUNTS
+    # -----------------------------------------------------------------
+    elif selected_admin_module.startswith("⚙️ 8."):
+        st.subheader("⚙️ ตั้งค่าระบบ, เครือข่ายฮาร์ดแวร์ IoT และบัญชีช่าง")
+        set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6 = st.tabs([
+            "🔧 7.1 เกณฑ์แจ้งเตือน & โควต้าตรวจประจำวัน",
+            "👷 7.2 จัดการบัญชีช่าง",
+            "📡 7.3 ตั้งค่า IoT",
+            "🖥️ 7.4 MQTT Live",
+            "📜 7.5 Audit Log",
+            "🗄️ 7.6 สำรอง/กู้คืนข้อมูล"
+        ])
+
+        with set_tab1:
+            col_s1, col_s2 = st.columns(2)
+            with col_s1:
+                st.markdown("#### ⚠️ ตั้งค่าเกณฑ์แจ้งเตือนอุปกรณ์ทั่วไปใกล้หมด")
+                with st.form("low_stock_setting_form"):
+                    new_threshold = st.number_input("แจ้งเตือนเมื่อจำนวนน้อยกว่าหรือเท่ากับ (ชิ้น)", min_value=0, value=low_stock_limit)
+                    if st.form_submit_button("บันทึกค่าเกณฑ์การแจ้งเตือน", type="primary"):
+                        set_settings_val('low_stock_threshold', new_threshold)
+                        done("บันทึกค่าการแจ้งเตือนสำเร็จ!")
+            with col_s2:
+                st.markdown("#### 🔄 ตั้งค่าและเพิ่มโควต้าการตรวจเช็คประจำวัน (นับรวมทุกคน)")
+                current_base_quota = int(get_settings_val('global_daily_quota', '3'))
+                with st.form("global_quota_form"):
+                    new_base_quota = st.number_input("กำหนดโควต้ารอบตรวจมาตรฐานต่อวัน (รอบ)", min_value=1, value=current_base_quota)
+                    reset_date = st.date_input("เลือกวันที่ต้องการเพิ่มรอบตรวจพิเศษ", value=get_now_th().date())
+                    date_str = reset_date.strftime("%Y-%m-%d")
+                    current_extra = int(get_settings_val(f"extra_quota_{date_str}", '0'))
+                    add_more_quota = st.number_input("ระบุจำนวนรอบพิเศษสำหรับวันนี้", min_value=0, value=current_extra)
+                    if st.form_submit_button("บันทึกการตั้งค่าโควต้า", type="primary"):
+                        set_settings_val('global_daily_quota', new_base_quota)
+                        set_settings_val(f"extra_quota_{date_str}", add_more_quota)
+                        done("บันทึกการตั้งค่าโควต้าเรียบร้อยแล้ว!")
+
+                st.markdown("#### ⏱️ เตือนคำขอที่รออนุมัตินาน")
+                with st.form("pending_request_alert_form"):
+                    new_pending_alert_hours = st.number_input(
+                        "แจ้งเตือนเมื่อรอเกิน (ชั่วโมง)", min_value=1,
+                        value=pending_req_alert_hours, step=1,
+                    )
+                    if st.form_submit_button("บันทึกเวลาแจ้งเตือน"):
+                        set_settings_val("pending_req_alert_hours", new_pending_alert_hours)
+                        done("บันทึกเวลาการแจ้งเตือนคำขอแล้ว")
+
+            st.markdown("#### 🎚️ เกณฑ์แจ้งเตือนสต็อกรายอุปกรณ์")
+            st.caption("เว้นเกณฑ์ว่างเพื่อใช้ค่าเกณฑ์รวมของระบบ · กำหนด 0 เพื่อแจ้งเตือนเมื่อหมดเท่านั้น")
+            if not items_df.empty:
+                stock_alert_editor_df = items_df[["id", "name", "category", "quantity"]].copy()
+                stock_alert_editor_df["เกณฑ์แจ้งเตือน"] = (
+                    items_df["alert_threshold"] if "alert_threshold" in items_df.columns else None
+                )
+                with st.form("per_item_stock_alert_form"):
+                    edited_alert_thresholds = st.data_editor(
+                        stock_alert_editor_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        disabled=["id", "name", "category", "quantity"],
+                        key="per_item_stock_alert_editor",
+                        column_config={
+                            "id": st.column_config.NumberColumn("รหัส"),
+                            "quantity": st.column_config.NumberColumn("คงเหลือ"),
+                            "เกณฑ์แจ้งเตือน": st.column_config.NumberColumn(
+                                "เกณฑ์แจ้งเตือน",
+                                min_value=0,
+                                step=1,
+                                format="%d",
+                                help="ปล่อยว่างเพื่อใช้เกณฑ์รวมของระบบ",
+                            ),
+                        },
+                    )
+                    if st.form_submit_button("บันทึกเกณฑ์รายอุปกรณ์", type="primary"):
+                        for _, alert_row in edited_alert_thresholds.iterrows():
+                            threshold_value = alert_row.get("เกณฑ์แจ้งเตือน")
+                            if pd.isna(threshold_value):
+                                db.items.update_one({"id": int(alert_row["id"])}, {"$unset": {"alert_threshold": ""}})
+                            else:
+                                db.items.update_one(
+                                    {"id": int(alert_row["id"])},
+                                    {"$set": {"alert_threshold": int(threshold_value)}},
+                                )
+                        refresh_items()
+                        log_audit("STOCK_ALERT_THRESHOLDS_UPDATE", "items", detail="Updated per-item stock alert thresholds")
+                        done("บันทึกเกณฑ์แจ้งเตือนรายอุปกรณ์เรียบร้อยแล้ว")
+
+        with set_tab2:
+            st.markdown("#### 🪪 ตั้งชื่อแสดงผลบัญชีผู้ใช้")
+            profile_users = [d.get("username", "") for d in db.tech_users.find({}, {"username": 1, "_id": 0})]
+            profile_roles = {u: "ช่าง" for u in profile_users}
+            try:
+                profile_admin_user = str(st.secrets["admin"]["username"])
+                if profile_admin_user:
+                    profile_users.insert(0, profile_admin_user)
+                    profile_roles[profile_admin_user] = "ผู้ดูแลระบบ"
+            except Exception:
+                pass
+            profile_users = list(dict.fromkeys([u for u in profile_users if u]))
+            profile_map = {d["username"]: d.get("display_name", "") for d in db.user_profiles.find({}, {"_id": 0, "username": 1, "display_name": 1})}
+            editor_rows = [{"Username": u, "ประเภทบัญชี": profile_roles.get(u, "ช่าง"), "ชื่อแสดงผล": profile_map.get(u, "")} for u in profile_users]
+            editor_key = f"user_profiles_editor_{st.session_state.get('profile_editor_ver', 0)}"
+            edited_profiles = st.data_editor(
+                pd.DataFrame(editor_rows),
+                use_container_width=True,
+                hide_index=True,
+                disabled=["Username", "ประเภทบัญชี"],
+                key=editor_key,
+                column_config={"ชื่อแสดงผล": st.column_config.TextColumn("ชื่อแสดงผล", help="กรอกชื่อที่ต้องการให้แสดงแทน Username")},
+            )
+            if st.button("💾 บันทึกชื่อแสดงผลทั้งหมด", type="primary", key="save_all_display_names"):
+                for _, profile_row in edited_profiles.iterrows():
+                    username_value = str(profile_row["Username"])
+                    display_value = str(profile_row.get("ชื่อแสดงผล", "") or "").strip()
+                    if display_value:
+                        db.user_profiles.update_one({"username": username_value}, {"$set": {"display_name": display_value}}, upsert=True)
+                    else:
+                        db.user_profiles.delete_one({"username": username_value})
+                get_display_name_map.clear()
+                st.session_state.profile_editor_ver = st.session_state.get("profile_editor_ver", 0) + 1
+                done("บันทึกชื่อแสดงผลทั้งหมดแล้ว")
+            st.markdown("---")
+            col_t1, col_t2 = st.columns(2)
+            with col_t1:
+                st.markdown("**➕ เพิ่มบัญชีช่างใหม่ (รายบุคคล)**")
+                with st.form("add_tech_form", clear_on_submit=True):
+                    new_t_user = st.text_input("Username ช่าง")
+                    new_t_pass = st.text_input("Password ช่าง", type="password")
+                    if st.form_submit_button("สร้างบัญชีช่าง", type="primary"):
+                        if new_t_user.strip() and new_t_pass.strip():
+                            if not db.tech_users.find_one({"username": new_t_user}, {"_id": 1}):
+                                t_id = get_next_sequence("tech_users_id")
+                                db.tech_users.insert_one({"id": t_id, "username": new_t_user, "password": hash_user_password(new_t_pass)})
+                                get_tech_users_df.clear()
+                                done(f"สร้างบัญชีช่าง '{new_t_user}' สำเร็จ!")
+                            else:
+                                st.error("Username นี้มีอยู่ในระบบแล้ว")
+                        else:
+                            st.error("กรุณากรอกข้อมูลให้ครบถ้วน")
+
+                st.markdown("---")
+                st.markdown("**✏️ แก้ไข / ลบบัญชีช่างรายบุคคล**")
+                tech_list_df = get_tech_users_df()
+                if not tech_list_df.empty:
+                    selected_tech_id = st.selectbox("เลือกบัญชีช่าง", tech_list_df['id'].astype(str) + " - " + tech_list_df['username'])
+                    if selected_tech_id:
+                        t_id_int = int(selected_tech_id.split(" - ")[0])
+                        t_row = tech_list_df[tech_list_df['id'] == t_id_int].iloc[0]
+                        with st.form(f"edit_tech_{t_id_int}"):
+                            edit_u = st.text_input("Username", value=t_row['username'])
+                            edit_p = st.text_input("Password ใหม่ (เว้นว่างหากไม่เปลี่ยน)", type="password")
+                            col_tu1, col_tu2 = st.columns(2)
+                            if col_tu1.form_submit_button("บันทึกการแก้ไข", type="primary"):
+                                update_doc = {"username": edit_u}
+                                if edit_p:
+                                    update_doc["password"] = hash_user_password(edit_p)
+                                db.tech_users.update_one({"id": t_id_int}, {"$set": update_doc})
+                                get_tech_users_df.clear()
+                                done("อัปเดตบัญชีช่างสำเร็จ!")
+                            if col_tu2.form_submit_button("ลบบัญชีนี้"):
+                                if db.tech_users.count_documents({}) <= 1:
+                                    st.error("ต้องเหลือบัญชีช่างไว้อย่างน้อย 1 บัญชี")
+                                else:
+                                    db.tech_users.delete_one({"id": t_id_int})
+                                    get_tech_users_df.clear()
+                                    done("ลบบัญชีช่างเรียบร้อยแล้ว!")
+
+            with col_t2:
+                st.markdown("**📁 นำเข้ารายชื่อช่างจากไฟล์ .txt**")
+                uploaded_tech_txt = st.file_uploader("เลือกไฟล์รายชื่อช่าง (.txt)", type=["txt"])
+                if uploaded_tech_txt is not None:
+                    content_str = uploaded_tech_txt.getvalue().decode("utf-8")
+                    parsed_techs = parse_tech_txt_content(content_str)
+                    st.info(f"ตรวจพบข้อมูลช่างในไฟล์จำนวน: **{len(parsed_techs)} บัญชี**")
+                    if parsed_techs:
+                        preview_df = pd.DataFrame(parsed_techs, columns=["Username", "Password"])
+                        preview_df["Password"] = "••••••••"
+                        st.dataframe(preview_df, use_container_width=True, hide_index=True)
+                        if st.button("🚀 ยืนยันนำเข้าบัญชีช่างทั้งหมดลงฐานข้อมูล", type="primary"):
+                            existing_users = {d["username"] for d in db.tech_users.find({}, {"username": 1, "_id": 0})}
+                            success_count, dup_count = 0, 0
+                            for u, p in parsed_techs:
+                                if u in existing_users:
+                                    dup_count += 1
+                                else:
+                                    db.tech_users.insert_one({"id": get_next_sequence("tech_users_id"), "username": u, "password": hash_user_password(p)})
+                                    existing_users.add(u)
+                                    success_count += 1
+                            get_tech_users_df.clear()
+                            done(f"นำเข้าสำเร็จ! เพิ่มใหม่ {success_count} บัญชี (ซ้ำ {dup_count} บัญชี)")
+
+        st.markdown("---")
+        st.markdown("#### 📅 ตารางกะช่าง & วันหยุดประจำสัปดาห์")
+        st.caption("ตั้งกะได้ทุกเมื่อ ค่าที่บันทึกจะมีผลตั้งแต่วันที่เลือก (ค่าเริ่มต้น = วันที่ 1 ของเดือนหน้า) ประวัติเดิมถูกเก็บไว้ให้ตรวจย้อนหลังได้")
+        _now_th = get_now_th()
+        _next_month_first = (_now_th.replace(day=28) + timedelta(days=4)).replace(day=1).date()
+        roster_eff = st.date_input("วันที่เริ่มใช้ตารางนี้", value=_next_month_first, key="roster_eff_date")
+        roster_eff_s = roster_eff.strftime("%Y-%m-%d")
+        if roster_eff_s < _now_th.strftime("%Y-%m-%d"):
+            st.error("วันที่เริ่มใช้ต้องเป็นวันนี้หรืออนาคต")
+        tech_roster_df = get_tech_users_df()
+        if tech_roster_df.empty:
+            st.info("ยังไม่มีบัญชีช่าง กรุณาเพิ่มบัญชีช่างก่อนตั้งกะ")
+        else:
+            cur_roster = get_roster_on(_now_th.strftime("%Y-%m-%d"))
+            shift_labels = {"": "ไม่กำหนดกะ"}
+            shift_labels.update({k: f"{v[0]} {v[1]}-{v[2]} น." for k, v in SHIFT_WINDOWS.items()})
+            off_labels = {"": "ไม่มีวันหยุดประจำ"}
+            off_labels.update({str(i): WEEKDAY_TH[i] for i in range(7)})
+            rows = []
+            for _, tr in tech_roster_df.sort_values("username").iterrows():
+                u = tr["username"]
+                cr = cur_roster.get(u, {"shift": "", "off": None})
+                rows.append({
+                    "Username": u,
+                    "กะ": shift_labels[cr["shift"]],
+                    "วันหยุดประจำสัปดาห์": off_labels["" if cr["off"] is None else str(cr["off"])],
+                    "ชื่อช่างในกลุ่มไลน์": str(tr.get("line_name", "") or ""),
+                    "LINE userId (ไม่บังคับ)": str(tr.get("line_user_id", "") or ""),
+                })
+            roster_edit = st.data_editor(
+                pd.DataFrame(rows), hide_index=True, use_container_width=True, key="roster_editor_v1",
+                disabled=["Username"],
+                column_config={
+                    "กะ": st.column_config.SelectboxColumn("กะ", options=list(shift_labels.values()), required=True),
+                    "วันหยุดประจำสัปดาห์": st.column_config.SelectboxColumn("วันหยุดประจำสัปดาห์", options=list(off_labels.values()), required=True),
+                    "ชื่อช่างในกลุ่มไลน์": st.column_config.TextColumn("ชื่อช่างในกลุ่มไลน์", help="ชื่อที่ใช้แท็กในข้อความแจ้งเตือน"),
+                    "LINE userId (ไม่บังคับ)": st.column_config.TextColumn("LINE userId (ไม่บังคับ)", help="userId ของช่าง ใช้ส่งข้อความส่วนตัวถึงช่าง (ช่างต้องเป็นเพื่อนกับ OA) ดูได้จาก webhook.site หลังพิมพ์ในกลุ่ม"),
+                },
+            )
+            if st.button("💾 บันทึกตารางกะและวันหยุด", type="primary", key="save_roster", disabled=roster_eff_s < _now_th.strftime("%Y-%m-%d")):
+                inv_shift = {v: k for k, v in shift_labels.items()}
+                inv_off = {v: k for k, v in off_labels.items()}
+                changed = 0
+                for _, er in roster_edit.iterrows():
+                    u = er["Username"]
+                    new_shift = inv_shift.get(er["กะ"], "")
+                    off_raw = inv_off.get(er["วันหยุดประจำสัปดาห์"], "")
+                    new_off = None if off_raw == "" else int(off_raw)
+                    cr = cur_roster.get(u, {"shift": "", "off": None})
+                    if new_shift != cr["shift"] or new_off != cr["off"]:
+                        db.tech_roster.insert_one({"username": u, "shift": new_shift, "off_weekday": new_off,
+                                                   "effective_from": roster_eff_s, "set_at": get_now_str()})
+                        changed += 1
+                    db.tech_users.update_one({"username": u}, {"$set": {
+                        "line_name": str(er["ชื่อช่างในกลุ่มไลน์"]).strip(),
+                        "line_user_id": str(er["LINE userId (ไม่บังคับ)"]).strip()}})
+                get_tech_users_df.clear()
+                log_audit("TECH_ROSTER_UPDATE", "tech_roster", detail=f"effective {roster_eff_s}, changed {changed} rows")
+                done(f"บันทึกแล้ว: เปลี่ยนกะ/วันหยุด {changed} รายการ มีผลตั้งแต่ {roster_eff_s}")
+
+            st.markdown("**🧪 ทดสอบการแจ้งเตือนช่าง**")
+            test_shift = st.selectbox("เลือกกะที่จะทดสอบ", list(SHIFT_WINDOWS.keys()), key="roster_test_shift",
+                                      format_func=lambda k: SHIFT_WINDOWS[k][0])
+            if st.button("📣 ส่งข้อความทดสอบถึงกลุ่มและช่างกะนี้", key="roster_test_btn"):
+                tg = on_duty_techs(test_shift, _now_th.strftime("%Y-%m-%d"), _now_th.weekday())
+                if not tg:
+                    st.warning("ไม่มีช่างในกะนี้วันนี้ (หรือหยุดประจำสัปดาห์)")
+                else:
+                    _c = get_iot_config()
+                    _st, _sum = notify_shift_alert(SHIFT_WINDOWS[test_shift][0], SHIFT_WINDOWS[test_shift][1],
+                                                   SHIFT_WINDOWS[test_shift][2], _now_th.strftime("%Y-%m-%d"), tg,
+                                                   _c["line_token"], _c["line_group_id"], title="🧪 ทดสอบระบบแจ้งเตือน")
+                    if _st == "alerted":
+                        st.success(f"ส่งทดสอบแล้ว · {_sum}")
+                    else:
+                        st.error(f"ส่งไม่สำเร็จ · {_sum}")
+
+            st.markdown("**📜 ประวัติการแจ้งเตือนการส่งผลตรวจ (ล่าสุด 15 รายการ)**")
+            _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
+            if _log_rows:
+                _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
+                              "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)"}
+                st.dataframe(pd.DataFrame([{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS[r["shift"]][0],
+                                            "สถานะ": _status_th.get(r.get("status"), r.get("status")),
+                                            "รายละเอียด": r.get("detail", "")} for r in _log_rows]),
+                             hide_index=True, use_container_width=True)
+            else:
+                st.caption("ยังไม่มีประวัติการแจ้งเตือน")
+
+        with set_tab3:
+            st.markdown("#### 📡 ตั้งค่าการเชื่อมต่อ HiveMQ Cloud และ LINE OA")
+            st.info("ข้อมูลเชื่อมต่ออ่านจาก App settings → Secrets ในส่วน [iot] เท่านั้น เพื่อไม่บันทึกข้อมูลลับลง MongoDB")
+            cfg = get_iot_config()
+            status_rows = [
+                {"บริการ": "MQTT", "สถานะ": "ตั้งค่าแล้ว" if cfg["mqtt_server"] and cfg["mqtt_user"] and cfg["mqtt_pass"] else "ยังตั้งค่าไม่ครบ"},
+                {"บริการ": "LINE", "สถานะ": "ตั้งค่าแล้ว" if cfg["line_token"] and cfg["line_group_id"] else "ยังตั้งค่าไม่ครบ"},
+            ]
+            st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
+            if st.button("🔄 เชื่อมต่อ MQTT ใหม่", type="primary"):
+                iot_mgr.connect()
+                done("สั่งเชื่อมต่อ MQTT ใหม่แล้ว")
+
+        with set_tab4:
+            st.markdown("#### 🖥️ มอนิเตอร์ข้อความ MQTT แบบสด (Live MQTT Broker Feed)")
+            with st.form("custom_mqtt_pub"):
+                cp1, cp2, cp3 = st.columns([1.2, 1.5, 0.8])
+                custom_topic = cp1.text_input("Topic", value="esp8266/servo")
+                custom_payload = cp2.text_input("Payload / Message", value="UP")
+                if cp3.form_submit_button("📤 Publish", type="primary", use_container_width=True):
+                    iot_mgr.publish(custom_topic, custom_payload)
+                    log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+                    st.toast(f"Published to {custom_topic}: {custom_payload}", icon="📡")
+                    st.rerun()
+            if iot_mgr.raw_mqtt_feed:
+                st.dataframe(pd.DataFrame(iot_mgr.raw_mqtt_feed), use_container_width=True, hide_index=True)
+            else:
+                st.info("ยังไม่มีข้อความ MQTT เข้ามาในเซสชันนี้")
+
+        with set_tab5:
+            st.markdown("#### 📜 ประวัติการกระทำของผู้ใช้ (Audit Log)")
+            st.caption("แสดงผู้กระทำ เวลา รายการ และค่าก่อน/หลัง เฉพาะการกระทำที่บันทึกในรุ่นนี้")
+            audit_rows = list(db.audit_logs.find({}, {"_id": 0}).sort("datetime", -1).limit(500))
+            if audit_rows:
+                audit_df = pd.DataFrame(audit_rows)
+                if "actor" in audit_df.columns:
+                    audit_df["actor"] = audit_df["actor"].map(get_display_name)
+                audit_df = audit_df.rename(columns={"datetime": "เวลา", "actor": "ผู้กระทำ", "role": "บทบาท", "action": "การกระทำ", "target": "รายการ", "before": "ค่าก่อน", "after": "ค่าหลัง", "detail": "รายละเอียด"})
+                st.dataframe(audit_df, use_container_width=True, hide_index=True)
+            else:
+                st.info("ยังไม่มีประวัติการกระทำ")
+
+        with set_tab6:
+            st.markdown("#### 🗄️ ส่งออกข้อมูลสำรอง")
+            st.caption("ไฟล์รวมข้อมูลอุปกรณ์ ประวัติยืม-คืน ผลตรวจ คำขอ บัญชีช่าง ชื่อแสดงผล การตั้งค่า และ Audit Log รวมรูปภาพที่เก็บในรายการด้วย")
+            backup_payload = make_database_backup()
+            backup_text = json_util.dumps(backup_payload, ensure_ascii=False, indent=2)
+            st.download_button(
+                "⬇️ ดาวน์โหลดไฟล์สำรองข้อมูล",
+                data=backup_text.encode("utf-8"),
+                file_name=f"equipmentlist_backup_{get_now_th().strftime('%Y%m%d_%H%M%S')}.json",
+                mime="application/json",
+                key="download_database_backup",
+            )
+
+            st.markdown("#### ♻️ กู้คืนข้อมูลจากไฟล์สำรอง")
+            st.warning("การกู้คืนจะแทนที่ข้อมูลในหมวดที่อยู่ในไฟล์สำรองทั้งหมด ควรดาวน์โหลดไฟล์สำรองปัจจุบันเก็บไว้ก่อน")
+            uploaded_backup = st.file_uploader(
+                "เลือกไฟล์สำรอง EquipmentList (.json)",
+                type=["json"],
+                key="restore_database_backup_file",
+            )
+            if uploaded_backup is not None:
+                try:
+                    backup_collections = validate_database_backup(json_util.loads(uploaded_backup.getvalue().decode("utf-8")))
+                    preview_counts = {name: len(backup_collections[name]) for name in BACKUP_COLLECTIONS}
+                    st.dataframe(
+                        pd.DataFrame([{"หมวดข้อมูล": name, "จำนวนรายการในไฟล์": count} for name, count in preview_counts.items()]),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    with st.form("restore_database_backup_form"):
+                        confirm_restore = st.checkbox("ฉันเข้าใจว่าการกู้คืนจะแทนที่ข้อมูลปัจจุบัน")
+                        restore_clicked = st.form_submit_button("♻️ ยืนยันกู้คืนข้อมูล", type="primary")
+                    if restore_clicked:
+                        if not confirm_restore:
+                            st.error("กรุณาติ๊กยืนยันก่อนกู้คืนข้อมูล")
+                        else:
+                            try:
+                                restore_database_backup(backup_collections)
+                                refresh_items(images=True)
+                                clear_tx_cache()
+                                clear_req_cache()
+                                clear_inspection_cache()
+                                get_tech_users_df.clear()
+                                get_settings_val.clear()
+                                log_audit("DATABASE_RESTORE", "backup", detail=f"Restored backup created at {uploaded_backup.name}")
+                                done("กู้คืนข้อมูลสำเร็จแล้ว")
+                            except Exception as restore_error:
+                                st.error(f"กู้คืนไม่สำเร็จ ระบบยกเลิกการเปลี่ยนแปลงแล้ว: {restore_error}")
+                except Exception as backup_error:
+                    st.error(f"อ่านไฟล์สำรองไม่ได้: {backup_error}")
+
+# =====================================================================
+#  ROLE 2: TECH VIEW (PURE INVENTORY ONLY - NO MQTT/DRAWER/WATER/FIRE)
+# =====================================================================
+elif st.session_state.role in TECH_ROLES:
+    # ซ่อน Sidebar ของช่างทั้งหมด
+    st.markdown("<style>section[data-testid='stSidebar']{display:none !important;}</style>", unsafe_allow_html=True)
+
+    # ส่วนหัวของช่าง: ไม่มีป้าย MQTT, Drawer, Water, Fire ใดๆ ทั้งสิ้น
+    st.markdown(f"""
+    <div class="app-hero">
+      <div>
+        <div class="t">🛠️ ระบบเช็คสถานะอุปกรณ์เครื่องมือช่าง & สระว่ายน้ำ</div>
+        <div class="s">ประจำวันที่ {get_now_str("%d/%m/%Y")}</div>
+      </div>
+      <div class="badge-row">
+        <span class="status-pill-top info">👷 {esc(get_display_name(st.session_state.username))} ({esc(st.session_state.role)})</span>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    _lite = st.toggle("⚡ โหมดประหยัดพลังงาน (แนะนำสำหรับมือถือ/เครื่องไม่แรง)", value=True, key="tech_lite_mode",
+                      help="เปิด: ปิดเอฟเฟกต์กระจกเบลอ/แอนิเมชั่นพื้นหลัง และแสดงเฉพาะหน้าที่เลือก (ปุ่มเมนูเหลือเฉพาะหน้าอื่น) "
+                           "ปิด: กลับเป็นหน้าตาเดิม (กระจกเต็มรูปแบบ และแท็บครบทุกหน้า)")
+    if _lite:
+        st.markdown("""<style>
+        .stApp::before, .stApp::after { display: none !important; animation: none !important; }
+        *, *::before, *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+        .glass-kpi, .app-hero, .iot-card, .req-banner, [data-testid="stExpander"], [data-testid="stForm"],
+        .stTabs [data-baseweb="tab-list"] { background: rgba(14, 30, 52, 0.95) !important; box-shadow: none !important; }
+        .stApp button { box-shadow: none !important; }
+        .glass-kpi:hover { transform: none !important; }
+        </style>""", unsafe_allow_html=True)
+
+    if st.session_state.role == ROLE_TECH_SP:
+        col_banner, col_btn_back = st.columns([3, 1])
+        with col_banner:
+            st.info("⭐ คุณเข้าใช้งานในสถานะ **ช่างประจำอาคารพิเศษ** (สิทธิ์พิเศษจากแอดมิน)")
+        with col_btn_back:
+            if st.button("🔙 สลับกลับเป็น 'ผู้ออกแบบ/ดูแลระบบ'", type="primary", use_container_width=True, key="banner_switch_back"):
+                switch_role(ROLE_ADMIN)
+
+    # KPI เฉพาะคลังอุปกรณ์เท่านั้น
+    st.markdown(f"""
+    <div class="kpi-grid">
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">รายการอุปกรณ์ทั้งหมด</span><span class="ic-badge">🛠️</span></div>
+        <div class="val"><span class="cnt" style="--n:{len(items_df)}"></span></div>
+      </div>
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">{abn_label}</span><span class="ic-badge">⚠️</span></div>
+        <div class="val" style="color:{'#F87171' if abn_cnt else '#34D399'} !important;"><span class="cnt" style="--n:{abn_cnt}"></span></div>
+      </div>
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">กำลังถูกยืมอยู่</span><span class="ic-badge">📤</span></div>
+        <div class="val"><span class="cnt" style="--n:{borrowed_cnt}"></span></div>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    col_a1, col_a2 = st.columns(2)
+    with col_a1:
+        if abn_cnt:
+            with st.expander(f"❌ {abn_title} ({abn_cnt} รายการ)"):
+                st.dataframe(abnormal_items[['name', 'category', 'status', 'quantity']], hide_index=True, use_container_width=True)
+        else:
+            st.success("✅ อุปกรณ์ทุกชิ้นอยู่ในสภาพปกติ")
+    with col_a2:
+        if low_cnt:
+            with st.expander(f"⚠️ อุปกรณ์ทั่วไปเหลือน้อย ({low_cnt} รายการ)"):
+                st.dataframe(low_stock_items[['name', 'category', 'quantity']], hide_index=True, use_container_width=True)
+        else:
+            st.success("✅ อุปกรณ์ทั่วไปทุกชิ้นมีจำนวนเพียงพอ")
+
+    # แจ้งเตือนรายการที่ถูกปรับลดจำนวนใน 7 วันล่าสุด (ถ้าไม่มีการปรับลดเลย จะไม่แสดงอะไร)
+    reduced_rows = get_recent_reductions_cached(7)
+    if reduced_rows:
+        with st.expander(f"📉 มีการปรับลดจำนวนอุปกรณ์ใน 7 วันล่าสุด ({len(reduced_rows)} รายการ)"):
+            st.dataframe(pd.DataFrame(reduced_rows), hide_index=True, use_container_width=True)
+
+    if borrowed_cnt:
+        with st.expander(f"📤 อุปกรณ์ที่กำลังถูกยืม ({borrowed_cnt} รายการ)"):
+            st.dataframe(pd.DataFrame([{
+                "อุปกรณ์": item_name_map.get(t["item_id"], "Unknown"),
+                "จำนวนที่ยืม": t.get("quantity", 1),
+                "ผู้ยืม": t.get("borrower_name"),
+                "ผู้ให้ยืม": get_display_name(t.get("giver_name")),
+                "วันที่ยืม": t.get("borrow_date"),
+            } for t in active_borrows]), hide_index=True, use_container_width=True)
+
+    def _tech_borrow_section():
         render_borrow_return_system()
-        
-    # --- ช่าง: ส่งคำขอเพิ่มอุปกรณ์เข้าคลัง (แสดงเฉพาะ 'อุปกรณ์ช่างทั่วไป' พร้อมช่องค้นหา) ---
-    with tech_main_tab[1]:
-        st.markdown("### 📦 ส่งคำขอเพิ่มอุปกรณ์เข้าคลัง (หมวดย่อย: อุปกรณ์ช่างทั่วไป)")
-        st.write("ค้นหาและเลือกอุปกรณ์ช่างทั่วไปที่ต้องการเพิ่มจำนวนเข้าคลัง ระบบจะส่งคำขอไปยังแอดมินเพื่อรออนุมัติบวกสต็อก")
-        
-        tools_requisition_df = items_df[(items_df['category'] == 'อุปกรณ์ช่าง') & (items_df['subcategory'] == 'อุปกรณ์ช่างทั่วไป')]
-        
-        req_search_keyword = st.text_input("🔍 ค้นหาชื่ออุปกรณ์ช่างทั่วไป...", placeholder="พิมพ์ชื่ออุปกรณ์เพื่อค้นหา", key="req_general_search")
-        if req_search_keyword.strip():
+
+    def _tech_withdraw_section():
+        st.markdown("### 📦 คำขอเพิ่มสต็อก (อุปกรณ์ช่างทั่วไป & อุปกรณ์สระว่ายน้ำ)")
+        tools_requisition_df = items_df[
+            ((items_df['category'] == 'อุปกรณ์ช่าง') & (items_df['subcategory'] == 'อุปกรณ์ช่างทั่วไป')) |
+            (items_df['category'] == 'อุปกรณ์สระว่ายน้ำ')
+        ] if not items_df.empty else pd.DataFrame()
+
+        req_search_keyword = st.text_input("🔍 ค้นหาชื่ออุปกรณ์...", placeholder="พิมพ์ชื่ออุปกรณ์เพื่อค้นหา", key="req_general_search")
+        if not tools_requisition_df.empty and req_search_keyword.strip():
             tools_requisition_df = tools_requisition_df[tools_requisition_df['name'].str.contains(req_search_keyword.strip(), case=False, na=False)]
-        
+
         if not tools_requisition_df.empty:
             with st.form("requisition_request_form", clear_on_submit=True):
-                req_item_dict = {f"#{row['id']} {row['name']} (คงเหลือในคลัง: {row['quantity']} ชิ้น)": row['id'] for _, row in tools_requisition_df.iterrows()}
-                sel_req_label = st.selectbox("เลือกอุปกรณ์ช่างทั่วไปที่ต้องการเพิ่มจำนวน *", list(req_item_dict.keys()))
-                
-                req_selected_id = req_item_dict[sel_req_label]
-                req_item_info = items_df[items_df['id'] == req_selected_id].iloc[0]
-                
+                item_dict = {f"{row['name']} (คงเหลือในคลัง: {row['quantity']} ชิ้น)": row['id']
+                             for _, row in tools_requisition_df.iterrows()}
+                sel_req_label = st.selectbox("เลือกอุปกรณ์ที่ต้องการเพิ่มจำนวน *", list(item_dict.keys()))
                 req_qty = st.number_input("จำนวนที่ต้องการเพิ่มเข้าคลัง *", min_value=1, value=1)
                 req_note = st.text_area("หมายเหตุ / เหตุผลที่ขอเพิ่ม *")
-                
-                if st.form_submit_button("📤 ส่งคำขอเพิ่มอุปกรณ์ (รอแอดมินอนุมัติ)"):
+
+                if st.form_submit_button("📤 ส่งคำขอเบิกของ (รอผู้ออกแบบ/ดูแลระบบอนุมัติ)", type="primary"):
                     if req_note.strip():
-                        now_time = datetime.now().strftime("%Y-%m-%d %H:%M")
-                        run_query("INSERT INTO requisition_requests (tech_name, item_id, quantity, note, status, request_date) VALUES (?,?,?,?,?,?)",
-                                  (st.session_state.username, req_selected_id, req_qty, req_note, 'รออนุมัติ', now_time), is_select=False)
-                        st.success(f"ส่งคำขอเพิ่ม '{req_item_info['name']}' จำนวน +{req_qty} ชิ้น ไปยังแอดมินเรียบร้อยแล้ว!")
-                        st.rerun()
+                        req_selected_id = item_dict[sel_req_label]
+                        db.requisition_requests.insert_one({
+                            "id": get_next_sequence("requisition_requests_id"),
+                            "tech_name": st.session_state.username, "item_id": req_selected_id,
+                            "quantity": req_qty, "note": req_note, "status": "รออนุมัติ",
+                            "request_date": get_now_str("%Y-%m-%d %H:%M"), "approval_date": None
+                        })
+                        clear_req_cache()
+                        done(f"ส่งคำขอเบิกของ '{item_name_map.get(req_selected_id, '')}' จำนวน +{req_qty} ชิ้น เรียบร้อยแล้ว!")
                     else:
-                        st.error("กรุณาระบุหมายเหตุหรือเหตุผลที่ขอเพิ่มอุปกรณ์")
+                        st.error("กรุณาระบุหมายเหตุหรือเหตุผลที่ขอเบิกของ")
         else:
-            st.info("ไม่พบรายการอุปกรณ์ช่างทั่วไปตามคำค้นหา")
-            
+            st.info("ไม่พบรายการอุปกรณ์ตามค้นหา")
+
         st.markdown("---")
-        st.markdown("#### 📜 ประวัติคำขอเพิ่มอุปกรณ์ของคุณ")
-        my_requests = run_query("""
-            SELECT r.id as 'รหัส', i.name as 'ชื่ออุปกรณ์', r.quantity as 'จำนวนที่ขอ', r.note as 'หมายเหตุ', r.request_date as 'วันที่ขอ', r.approval_date as 'วันที่อนุมัติ', r.status as 'สถานะ'
-            FROM requisition_requests r JOIN items i ON r.item_id = i.id
-            WHERE r.tech_name = ? ORDER BY r.id DESC
-        """, (st.session_state.username,))
-        if not my_requests.empty:
-            st.dataframe(my_requests, use_container_width=True, hide_index=True)
+        st.markdown("#### 📜 ประวัติคำขอเบิกของของคุณ")
+        my_reqs_list = get_my_reqs(st.session_state.username)
+        if my_reqs_list:
+            st.dataframe(pd.DataFrame([{
+                "รหัส": r["id"], "ชื่ออุปกรณ์": item_name_map.get(r["item_id"], "Unknown"),
+                "จำนวนที่ขอ": r.get("quantity"), "หมายเหตุ": r.get("note"),
+                "วันที่ขอ": r.get("request_date"), "วันที่อนุมัติ": r.get("approval_date"),
+                "สถานะ": r.get("status")
+            } for r in my_reqs_list]), use_container_width=True, hide_index=True)
         else:
-            st.info("ยังไม่มีประวัติการส่งคำขอเพิ่มอุปกรณ์")
-        
-    with tech_main_tab[0]:
+            st.info("ยังไม่มีประวัติการส่งคำขอเบิกของ")
+
+    def _tech_inspect_section():
         tech_category_choice = st.radio("เลือกหมวดหมู่การทำงาน", ["🔧 หมวดอุปกรณ์ช่าง", "🏊 หมวดอุปกรณ์สระว่ายน้ำ"], horizontal=True)
         st.markdown("---")
-        
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        
-        if tech_category_choice == "🔧 หมวดอุปกรณ์ช่าง":
-            st.markdown("### 🔧 หมวดอุปกรณ์ช่าง (คลิกชื่อเพื่อดูรูปภาพ & เช็คสถานะ)")
-            st.write("คำชี้แจง: คลิกที่ชื่ออุปกรณ์เพื่อดูรูปภาพ และทำเครื่องหมายแจ้งปัญหาตามประเภทที่กำหนด")
-            
-            global_inspections = run_query("SELECT COUNT(*) as cnt FROM inspections WHERE category = 'อุปกรณ์ช่าง' AND inspection_date LIKE ?", 
-                                          (f"{today_str}%",))
-            global_count = int(global_inspections.iloc[0]['cnt']) if not global_inspections.empty else 0
-            
-            q_setting = run_query("SELECT value FROM settings WHERE key='global_daily_quota'")
-            base_quota = int(q_setting.iloc[0]['value']) if not q_setting.empty else 3
-            
-            extra_df = run_query("SELECT value FROM settings WHERE key=?", (f"extra_quota_{today_str}",))
-            extra_quota = int(extra_df.iloc[0]['value']) if not extra_df.empty else 0
-            
-            total_allowed = base_quota + extra_quota
-            
-            st.info(f"📌 โควตารวมการตรวจหมวดอุปกรณ์ช่างของวันนี้: ใช้ไปแล้ว **{global_count} / {total_allowed} ครั้ง** (นับรวมทุกคนในระบบ)")
-            
-            if global_count >= total_allowed:
-                st.error("⚠️ ครบโควตารอบการตรวจสำหรับวันนี้แล้ว (กรุณาติดต่อแอดมินเพื่อเพิ่มรอบตรวจพิเศษ)")
-            else:
-                tools_df = items_df[(items_df['category'] == 'อุปกรณ์ช่าง') & (items_df['quantity'] > 0)]
-                
-                if not tools_df.empty:
-                    tech_search = st.text_input("🔍 ค้นหาอุปกรณ์ช่าง...", key="tech_search_box")
-                    if tech_search.strip():
-                        tools_df = tools_df[tools_df['name'].str.contains(tech_search.strip(), case=False, na=False)]
-                    
-                    with st.container(height=500):
-                        item_reports = {}
-                        for _, row in tools_df.iterrows():
-                            # จัดเรียงเลย์เอาต์ใหม่: ชื่อ+จำนวน (ซ้าย), ปุ่มติ๊กแจ้งปัญหา (กลาง), ประเภทปัญหา+รายละเอียด (ขวา)
-                            col_item, col_flag, col_detail = st.columns([2.5, 1, 2.5])
-                            
-                            with col_item:
-                                with st.expander(f"🛠️ {row['name']} (คงเหลือ: {row['quantity']})"):
-                                    pil_img = get_pil_image_from_base64(row['image'])
-                                    if pil_img:
-                                        st.image(pil_img, width=220, caption=f"รูปภาพ: {row['name']}")
-                                    else:
-                                        st.info("*(ไม่มีรูปภาพประกอบสำหรับรายการนี้)*")
-                            
-                            with col_flag:
-                                st.write("") # จัดระยะแนวตั้งให้ตรงกับแถว Expander
-                                is_flagged = st.checkbox("แจ้งปัญหา", key=f"flag_{row['id']}")
-                                
-                            with col_detail:
-                                issue_type = "ปกติ"
-                                issue_detail = ""
-                                damaged_qty = 0
-                                damaged_detail = ""
-                                damaged_photo_b64 = ""
-                                if is_flagged:
-                                    issue_type = st.selectbox(
-                                        "ประเภทปัญหา *", 
-                                        ["-- เลือกประเภท --", "กำลังใช้งาน", "อุปกรณ์หมด", "ชำรุด", "สูญหาย"], 
-                                        key=f"issue_type_{row['id']}"
-                                    )
-                                    if issue_type == "กำลังใช้งาน":
-                                        issue_detail = st.text_input("ระบุรายละเอียดการใช้งาน *", key=f"issue_detail_{row['id']}")
-                                    elif issue_type == "ชำรุด":
-                                        damaged_qty = st.number_input("จำนวนที่ชำรุด *", min_value=1, max_value=int(row['quantity']), value=1, key=f"broken_qty_{row['id']}")
-                                        damaged_detail = st.text_area("รายละเอียดอาการชำรุด *", key=f"broken_detail_{row['id']}")
-                                        damaged_photo = st.file_uploader("รูปอุปกรณ์ที่ชำรุด *", type=["jpg", "jpeg", "png"], key=f"broken_photo_{row['id']}")
-                                        if damaged_photo is not None:
-                                            damaged_photo_b64 = base64.b64encode(damaged_photo.getvalue()).decode("utf-8")
-                                        
-                            item_reports[row['id']] = {"flagged": is_flagged, "status": issue_type, "detail": issue_detail, "damaged_qty": damaged_qty, "damaged_detail": damaged_detail, "damaged_photo": damaged_photo_b64}
-                            st.markdown("<hr style='margin: 5px 0;'>", unsafe_allow_html=True)
-                            
-                    st.markdown("<br>", unsafe_allow_html=True)
-                    photo_required = st.session_state.role != "แอดมิน"
-                    if photo_required:
-                        st.markdown("### 📸 รูปถ่ายรวมหน้างาน / ภาพประกอบการตรวจเช็ค (บังคับครบทั้ง 4 รูป)")
-                    else:
-                        st.info("โหมดแอดมิน: ไม่จำเป็นต้องแนบรูปถ่ายหน้างาน")
-                    if "tech_photo_count" not in st.session_state:
-                        st.session_state.tech_photo_count = 4
-                        
-                    uploaded_photos_b64 = []
-                    for i in range(4 if photo_required else 0):
-                        up_file = st.file_uploader(f"รูปถ่ายรวมที่ {i+1} *", type=["jpg", "jpeg", "png"], key=f"tech_p_{i}")
-                        if up_file is not None:
-                            b64_str = base64.b64encode(up_file.read()).decode("utf-8")
-                            uploaded_photos_b64.append(b64_str)
-                            
-                    st.markdown("<br>", unsafe_allow_html=True)
-                    if st.button(f"💾 ยืนยันส่งผลตรวจ (รอบที่ {global_count + 1})", type="primary", use_container_width=True):
-                        has_error = False
-                        error_msg = ""
-                        
-                        for item_id, data in item_reports.items():
-                            if data["flagged"]:
-                                if data["status"] == "-- เลือกประเภท --":
-                                    has_error = True
-                                    error_msg = "❌ กรุณาเลือกประเภทปัญหาให้ครบถ้วนสำหรับรายการที่ติ๊ก"
-                                    break
-                                if data["status"] == "ชำรุด" and (not data["damaged_detail"].strip() or not data["damaged_photo"]):
-                                    has_error = True
-                                    error_msg = "❌ กรุณาระบุรายละเอียดและแนบรูปอุปกรณ์ที่ชำรุด"
-                                    break
-                                if data["status"] == "กำลังใช้งาน" and not data["detail"].strip():
-                                    has_error = True
-                                    error_msg = "❌ กรุณากรอกรายละเอียดการใช้งานสำหรับรายการที่เลือก 'กำลังใช้งาน'"
-                                    break
-                        
-                        if not has_error and photo_required and len(uploaded_photos_b64) < 4:
-                            has_error = True
-                            error_msg = "❌ กรุณาอัปโหลดรูปถ่ายรวมหน้างานให้ครบทั้ง 4 รูป จึงจะสามารถยืนยันผลตรวจได้"
-                            
-                        if has_error:
-                            st.error(error_msg)
-                        else:
-                            now_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            flagged_summaries = []
-                            
-                            for item_id, data in item_reports.items():
-                                item_row = items_df[items_df['id'] == item_id].iloc[0]
-                                curr_q = int(item_row['quantity'])
-                                item_name = item_row['name']
-                                
-                                if data["flagged"]:
-                                    final_st = data["status"]
-                                    if data["status"] == "กำลังใช้งาน" and data["detail"].strip():
-                                        final_st = f"กำลังใช้งาน ({data['detail']})"
-                                    
-                                    if data["status"] in ["อุปกรณ์หมด", "สูญหาย"]:
-                                        new_q = max(0, curr_q - 1)
-                                        run_query("UPDATE items SET status = ?, quantity = ? WHERE id = ?", (final_st, new_q, item_id), is_select=False)
-                                    elif data["status"] == "ชำรุด":
-                                        broken_qty = int(data["damaged_qty"])
-                                        run_query("UPDATE items SET status = ?, quantity = MAX(0, quantity - ?) WHERE id = ?", (final_st, broken_qty, item_id), is_select=False)
-                                        run_query("INSERT INTO damaged_items (item_id, item_name, quantity, detail, image, reported_by, report_date) VALUES (?,?,?,?,?,?,?)", (item_id, item_name, broken_qty, data["damaged_detail"], data["damaged_photo"], st.session_state.username, now_time), is_select=False)
-                                    else:
-                                        run_query("UPDATE items SET status = ? WHERE id = ?", (final_st, item_id), is_select=False)
-                                        
-                                    detail_txt = f"{item_name}: {data['status']}" + (f" ({data['detail']})" if data['detail'] else "")
-                                    flagged_summaries.append(detail_txt)
-                                else:
-                                    run_query("UPDATE items SET status = ? WHERE id = ?", ("ปกติ", item_id), is_select=False)
-                                    
-                            photos_str = "|||".join(uploaded_photos_b64)
-                            summary_details = ", ".join(flagged_summaries) if flagged_summaries else "ปกติทุกรายการ"
-                            summary_note = f"รอบที่ {global_count+1} | รายการผิดปกติ: {summary_details}"
-                            
-                            run_query("INSERT INTO inspections (tech_name, category, inspection_date, session_num, details, photos) VALUES (?,?,?,?,?,?)",
-                                      (st.session_state.username, 'อุปกรณ์ช่าง', now_time, global_count+1, summary_note, photos_str), is_select=False)
-                            
-                            line_alerts = []
-                            for iid, report in item_reports.items():
-                                if report["flagged"] and report["status"] in ["กำลังใช้งาน", "อุปกรณ์หมด", "ชำรุด"]:
-                                    nm = items_df[items_df['id'] == iid].iloc[0]['name']
-                                    desc = nm + ": " + report["status"]
-                                    if report["detail"]:
-                                        desc += " (" + report["detail"] + ")"
-                                    if report["status"] == "ชำรุด":
-                                        desc += " จำนวน " + str(report["damaged_qty"]) + " ชิ้น"
-                                    line_alerts.append(desc)
-                            if line_alerts:
-                                ok, line_msg = send_line_group_message("📋 แจ้งผลตรวจอุปกรณ์\nผู้ตรวจ: " + st.session_state.username + "\n" + "\n".join(line_alerts))
-                                if ok:
-                                    st.success(line_msg)
-                                else:
-                                    st.warning(line_msg)
-                            st.success("บันทึกผลการตรวจสอบเรียบร้อยแล้ว!")
-                            st.rerun()
-                else:
-                    st.info("ไม่มีอุปกรณ์ช่างให้ตรวจสอบในขณะนี้")
-                    
-        else:
-            st.markdown("### 🏊 หมวดอุปกรณ์สระว่ายน้ำ (เช็คสถานะและจำนวน)")
-            st.write("รายการอุปกรณ์ใช้งานสระที่ระบุสามารถเลือกสถานะและแจ้งชำรุดได้เหมือนเครื่องมือช่าง")
-            
-            pool_df = items_df[items_df['category'] == 'อุปกรณ์สระว่ายน้ำ']
-            if not pool_df.empty:
-                tech_pool_search = st.text_input("🔍 ค้นหาอุปกรณ์สระว่ายน้ำ...", key="tech_pool_search_box")
-                if tech_pool_search.strip():
-                    pool_df = pool_df[pool_df['name'].str.contains(tech_pool_search.strip(), case=False, na=False)]
-                    
-                with st.container(height=500):
-                    updated_quantities = {}
-                    pool_reports = {}
-                    status_pool_names = ["ตาข่ายตักขยะสระว่ายน้ำ", "แปรงขัดสระว่ายน้ำ", "ด้ามจับยาว", "ด้ามจับสั้น", "สายดูดตะกอน", "หัวดูดตะกอน"]
-                    for _, row in pool_df.iterrows():
-                        with st.expander(f"📦 {row['name']} (คงเหลือปัจจุบัน: {row['quantity']} ชิ้น)"):
-                            pil_img = get_pil_image_from_base64(row['image'])
-                            if pil_img:
-                                st.image(pil_img, width=220, caption=f"รูปภาพ: {row['name']}")
-                            else:
-                                st.info("*(ไม่มีรูปภาพประกอบสำหรับรายการนี้)*")
-                                
-                        if any(name in str(row['name']) for name in status_pool_names):
-                            flagged = st.checkbox("แจ้งปัญหา", key=f"pool_flag_{row['id']}")
-                            status = "ปกติ"
-                            detail = ""
-                            broken_qty = 0
-                            broken_detail = ""
-                            broken_image = ""
-                            if flagged:
-                                status = st.selectbox("ประเภทปัญหา", ["-- เลือกประเภท --", "กำลังใช้งาน", "อุปกรณ์หมด", "ชำรุด", "สูญหาย"], key=f"pool_status_{row['id']}")
-                                if status == "กำลังใช้งาน":
-                                    detail = st.text_input("ระบุรายละเอียดการใช้งาน *", key=f"pool_use_{row['id']}")
-                                elif status == "ชำรุด":
-                                    broken_qty = st.number_input("จำนวนที่ชำรุด *", min_value=1, max_value=int(row['quantity']), value=1, key=f"pool_broken_qty_{row['id']}")
-                                    broken_detail = st.text_area("รายละเอียดอาการชำรุด *", key=f"pool_broken_detail_{row['id']}")
-                                    f = st.file_uploader("รูปอุปกรณ์ที่ชำรุด *", type=["jpg", "jpeg", "png"], key=f"pool_broken_image_{row['id']}")
-                                    if f is not None:
-                                        broken_image = base64.b64encode(f.getvalue()).decode("utf-8")
-                            pool_reports[row['id']] = {"flagged": flagged, "status": status, "detail": detail, "broken_qty": broken_qty, "broken_detail": broken_detail, "broken_image": broken_image}
-                        else:
-                            new_qty = st.number_input(f"จำนวนคงเหลือ: {row['name']}", min_value=0, value=int(row['quantity']), key=f"pool_q_{row['id']}")
-                            updated_quantities[row['id']] = new_qty
-                        st.markdown("---")
-                        
-                pool_photo_required = st.session_state.role != "แอดมิน"
-                if pool_photo_required:
-                    st.markdown("### 📸 รูปถ่ายรวมหน้างานสระว่ายน้ำ (บังคับครบทั้ง 4 รูป)")
-                else:
-                    st.info("โหมดแอดมิน: ไม่จำเป็นต้องแนบรูปถ่ายหน้างาน")
-                uploaded_pool_photos_b64 = []
-                for i in range(4 if pool_photo_required else 0):
-                    up_file = st.file_uploader(f"รูปถ่ายรวมสระที่ {i+1} *", type=["jpg", "jpeg", "png"], key=f"tech_pool_p_{i}")
-                    if up_file is not None:
-                        b64_str = base64.b64encode(up_file.read()).decode("utf-8")
-                        uploaded_pool_photos_b64.append(b64_str)
-                        
-                st.markdown("<br>", unsafe_allow_html=True)
-                if st.button("💾 บันทึกจำนวนอุปกรณ์สระว่ายน้ำ", type="primary", use_container_width=True):
-                    validation_error = None
-                    for pool_id, report in pool_reports.items():
-                        if report["flagged"] and report["status"] == "-- เลือกประเภท --":
-                            validation_error = "กรุณาเลือกสถานะให้ครบถ้วน"
-                        elif report["flagged"] and report["status"] == "กำลังใช้งาน" and not report["detail"].strip():
-                            validation_error = "กรุณาระบุรายละเอียดการใช้งาน"
-                        elif report["flagged"] and report["status"] == "ชำรุด" and (not report["broken_detail"].strip() or not report["broken_image"]):
-                            validation_error = "กรุณาระบุรายละเอียดและแนบรูปอุปกรณ์ชำรุด"
-                    if not validation_error and pool_photo_required and len(uploaded_pool_photos_b64) < 4:
-                        validation_error = "กรุณาอัปโหลดรูปถ่ายรวมหน้างานให้ครบ 4 รูป"
-                    if validation_error:
-                        st.error("❌ " + validation_error)
-                    else:
-                        now_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        pool_summaries = []
-                        for item_id, q_val in updated_quantities.items():
-                            old_row = items_df[items_df['id'] == item_id].iloc[0]
-                            run_query("UPDATE items SET quantity = ? WHERE id = ?", (q_val, item_id), is_select=False)
-                            if q_val != int(old_row['quantity']):
-                                pool_summaries.append(f"{old_row['name']}: ปรับจาก {old_row['quantity']} เหลือ {q_val}")
-                        pool_line_alerts = []
-                        for item_id, report in pool_reports.items():
-                            old_row = items_df[items_df['id'] == item_id].iloc[0]
-                            name = old_row['name']
-                            if report['flagged']:
-                                status = report['status']
-                                if status == "อุปกรณ์หมด" or status == "สูญหาย":
-                                    run_query("UPDATE items SET status=?, quantity=MAX(0, quantity-1) WHERE id=?", (status, item_id), is_select=False)
-                                elif status == "ชำรุด":
-                                    qty = int(report['broken_qty'])
-                                    run_query("UPDATE items SET status=?, quantity=MAX(0, quantity-?) WHERE id=?", (status, qty, item_id), is_select=False)
-                                    run_query("INSERT INTO damaged_items (item_id,item_name,quantity,detail,image,reported_by,report_date) VALUES (?,?,?,?,?,?,?)", (item_id,name,qty,report['broken_detail'],report['broken_image'],st.session_state.username,now_time), is_select=False)
-                                else:
-                                    run_query("UPDATE items SET status=? WHERE id=?", (status, item_id), is_select=False)
-                                pool_line_alerts.append(name + ": " + status + (" (" + report['detail'] + ")" if report['detail'] else ""))
-                            else:
-                                run_query("UPDATE items SET status='ปกติ' WHERE id=?", (item_id,), is_select=False)
-                                
-                        photos_str = "|||".join(uploaded_pool_photos_b64)
-                        summary_note = "อัปเดตจำนวนอุปกรณ์สระว่ายน้ำ" + (f" | การเปลี่ยนแปลง: {', '.join(pool_summaries)}" if pool_summaries else "")
-                        run_query("INSERT INTO inspections (tech_name, category, inspection_date, session_num, details, photos) VALUES (?,?,?,?,?,?)",
-                                  (st.session_state.username, 'อุปกรณ์สระว่ายน้ำ', now_time, 1, summary_note, photos_str), is_select=False)
-                        if pool_line_alerts:
-                            ok, line_msg = send_line_group_message("🏊 แจ้งสถานะอุปกรณ์สระว่ายน้ำ\nผู้ตรวจ: " + st.session_state.username + "\n" + "\n".join(pool_line_alerts))
-                            if ok:
-                                st.success(line_msg)
-                            else:
-                                st.warning(line_msg)
-                                  
-                        st.success("อัปเดตจำนวนอุปกรณ์สระว่ายน้ำเรียบร้อยแล้ว!")
-                        st.rerun()
-            else:
-                st.info("ไม่มีอุปกรณ์สระว่ายน้ำในระบบ")
+        _render_tech_inspection_tab(tech_category_choice)
 
-
+    render_sections([("📋 ตรวจสอบอุปกรณ์", _tech_inspect_section), ("📦 เบิกอุปกรณ์", _tech_withdraw_section),
+                     ("🔄 ระบบยืม-คืน อุปกรณ์", _tech_borrow_section),
+                     ("🔧 อุปกรณ์ชำรุด", lambda: render_defective_registry(st.session_state.get("original_role") == ROLE_ADMIN))],
+                    "tech_main_sel", _lite)
