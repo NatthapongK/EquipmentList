@@ -686,12 +686,14 @@ def notify_shift_alert(label, s_hm, e_hm, today, techs, token, group_id, title="
     return ("alerted" if ok_g else "send_failed"), summary
 
 def send_line_message_obj(msg_obj, token, group_id):
+    """ส่ง push เข้า LINE: msg_obj เป็น dict ข้อความเดียว หรือ list ของข้อความ (สูงสุด 5 ข้อความต่อครั้ง)"""
     if requests is None or not token or not group_id:
         return False, "Missing LINE Token or Group ID"
     try:
+        msgs = msg_obj if isinstance(msg_obj, list) else [msg_obj]
         r = requests.post("https://api.line.me/v2/bot/message/push",
                           headers={"Content-Type": "application/json; charset=UTF-8", "Authorization": f"Bearer {token}"},
-                          json={"to": group_id, "messages": [msg_obj]}, timeout=8)
+                          json={"to": group_id, "messages": msgs}, timeout=8)
         return (200 <= r.status_code < 300), f"HTTP {r.status_code}"
     except Exception as e:
         return False, str(e)
@@ -2859,13 +2861,21 @@ def collect_tool_report(rid, row):
             err = f"❌ {row['name']}: กรุณาแนบรูปอุปกรณ์ที่ชำรุดอย่างน้อย 1 รูป"
     return rep, err
 
-def apply_tool_report(rid, name, category, orig_q, cur_q, data):
+LINE_ALERT_STATUSES = ("กำลังใช้งาน", "อุปกรณ์หมด")  # สถานะชั่วคราวที่แจ้งตอนเปลี่ยน และแจ้งอีกครั้งตอนกลับมาปกติ
+
+def _base_status(status):
+    return str(status or "ปกติ").split(" (")[0].strip()
+
+def apply_tool_report(rid, name, category, orig_q, cur_q, data, prev_status="ปกติ"):
     """คำนวณการอัปเดตของอุปกรณ์ 1 ชิ้น คืน (ops, สรุป, change, ข้อความแจ้ง LINE, งานบันทึกชำรุด)
-    - ชำรุด: ตัดจำนวนคงเหลือและจำนวนตั้งต้นออกถาวรตามจำนวนที่ชำรุด + สร้างรายการในทะเบียนอุปกรณ์ชำรุด
-    - สถานะอื่น: เหมือนเดิม (ชั่วคราว คืนค่าเมื่อตรวจเป็นปกติ)"""
+    - ชำรุด: ตัดจำนวนคงเหลือและจำนวนตั้งต้นออกถาวรตามจำนวนที่ชำรุด + สร้างรายการในทะเบียนอุปกรณ์ชำรุด (แจ้ง LINE ทุกครั้งที่แจ้งชำรุดใหม่)
+    - กำลังใช้งาน/หมด: แจ้ง LINE เฉพาะครั้งแรกที่สถานะเปลี่ยน (ถ้าสถานะเดิมอยู่แล้วจะไม่แจ้งซ้ำ)
+    - กลับมาปกติ: แจ้ง LINE 1 ครั้งเมื่อสถานะเดิมเป็นกำลังใช้งาน/หมด (กรณีชำรุด แจ้งตอนแอดมินบันทึก 'ซ่อมแล้ว')"""
     UpdateOne = pymongo.operations.UpdateOne
+    prev_base = _base_status(prev_status)
     if not data["flagged"]:
-        return [UpdateOne({"id": rid}, {"$set": {"status": "ปกติ", "quantity": orig_q}})], None, None, None, None
+        recovered = f"✅ กลับมาปกติ: {name} (เดิม: {prev_base})" if prev_base in LINE_ALERT_STATUSES else None
+        return [UpdateOne({"id": rid}, {"$set": {"status": "ปกติ", "quantity": orig_q}})], None, None, recovered, None
     st_ = data["status"]
     if st_ == "ชำรุด":
         q_def = max(1, min(int(data["qty"]), orig_q))
@@ -2884,36 +2894,98 @@ def apply_tool_report(rid, name, category, orig_q, cur_q, data):
     summary = f"{name}: {st_}" + (f" ({data['detail']})" if data["detail"] else "")
     change = {"item_id": rid, "name": name, "old_qty": cur_q, "new_qty": new_q, "reason": st_} if new_q < cur_q else None
     alert = None
-    if st_ == "กำลังใช้งาน":
-        alert = f"🟡 กำลังใช้งาน: {name} ({data['detail']})" + (f" {data['qty']} ชิ้น" if data["qty"] > 1 else "")
-    elif st_ == "อุปกรณ์หมด":
-        alert = f"🟠 อุปกรณ์หมด: {name}"
+    if prev_base != st_:  # แจ้งเฉพาะตอนสถานะเปลี่ยนจริง
+        if st_ == "กำลังใช้งาน":
+            alert = f"🟡 กำลังใช้งาน: {name} ({data['detail']})" + (f" {data['qty']} ชิ้น" if data["qty"] > 1 else "")
+        elif st_ == "อุปกรณ์หมด":
+            alert = f"🟠 อุปกรณ์หมด: {name}"
     return ops, summary, change, alert, None
 
+LINE_IMAGE_KEEP_DAYS = 14
+
+def _line_image_base_url():
+    """URL สาธารณะ (HTTPS) ของโฟลเดอร์ static ของแอป เช่น https://xxx.streamlit.app/app/static (LINE ต้องดึงรูปจาก URL เท่านั้น)"""
+    try:
+        return str(st.secrets.get("iot", {}).get("line_image_base_url", "") or "").strip().rstrip("/")
+    except Exception:
+        return ""
+
+def publish_line_images(b64_list, prefix):
+    """เขียนรูป (base64 ที่บีบอัดแล้ว) ลงโฟลเดอร์ static แล้วคืน (รายการ URL, ข้อความผิดพลาดหรือว่าง)"""
+    if not b64_list:
+        return [], ""
+    base = _line_image_base_url()
+    if not base:
+        return [], "ยังไม่ได้ตั้ง line_image_base_url ใน Secrets"
+    try:
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "line_images")
+        os.makedirs(folder, exist_ok=True)
+        now = time.time()
+        for fn in os.listdir(folder):  # ล้างไฟล์เก่า
+            fp = os.path.join(folder, fn)
+            if os.path.isfile(fp) and now - os.path.getmtime(fp) > LINE_IMAGE_KEEP_DAYS * 86400:
+                os.remove(fp)
+        urls = []
+        for n, b64 in enumerate(b64_list, 1):
+            fn = f"{prefix}_{n}_{secrets.token_hex(8)}.jpg"  # ชื่อสุ่ม กันเดา URL
+            with open(os.path.join(folder, fn), "wb") as fh:
+                fh.write(b64_to_bytes(b64))
+            urls.append(f"{base}/line_images/{fn}")
+        # ตรวจว่า LINE จะดึงรูปได้จริง (เปิด static serving และแอปเป็นสาธารณะ)
+        r = requests.get(urls[0], timeout=6, stream=True)
+        ok = r.status_code == 200 and "image" in r.headers.get("Content-Type", "")
+        r.close()
+        if not ok:
+            return [], f"เข้าถึง URL รูปไม่ได้ (HTTP {r.status_code}) ตรวจ enableStaticServing และการเปิดแอปเป็นสาธารณะ"
+        return urls, ""
+    except Exception as e:
+        return [], str(e)
+
 def store_defect_records(jobs, reporter, insp_id):
-    """บันทึกรายการอุปกรณ์ชำรุด (รูป + รายละเอียด) ลงทะเบียน"""
+    """บันทึกรายการอุปกรณ์ชำรุด (รูป + รายละเอียด) ลงทะเบียน คืน (URL รูปสำหรับส่ง LINE, ข้อความผิดพลาดของการส่งรูป)"""
+    all_urls, errs = [], []
     for j in jobs:
         files = (j.get("files") or [])[:MAX_DEFECT_PHOTOS]
-        photos = "|||".join(compress_image_to_base64(f, max_size=(1000, 1000), quality=70) for f in files)
+        b64_list = [compress_image_to_base64(f, max_size=(1000, 1000), quality=70) for f in files]
+        defect_id = get_next_sequence("defective_items_id")
         db.defective_items.insert_one({
-            "id": get_next_sequence("defective_items_id"), "item_id": j["item_id"], "item_name": j["item_name"],
+            "id": defect_id, "item_id": j["item_id"], "item_name": j["item_name"],
             "category": j["category"], "quantity": j["quantity"], "remaining_after": j["remaining_after"],
-            "detail": j["detail"], "photos": photos, "reported_by": reporter, "reported_at": get_now_str(),
+            "detail": j["detail"], "photos": "|||".join(b64_list), "reported_by": reporter, "reported_at": get_now_str(),
             "status": "รอดำเนินการ", "inspection_id": insp_id,
         })
+        urls, err = publish_line_images(b64_list, f"defect{defect_id}")
+        all_urls.extend(urls)
+        if err:
+            errs.append(err)
     if jobs:
         get_defective_list.clear()
+    return all_urls, "; ".join(dict.fromkeys(errs))
 
-def send_inspection_alert(category, reporter, alert_lines):
-    """ส่งสรุปรายการที่ชำรุด/หมด/กำลังใช้งานเข้า LINE กลุ่ม คืนข้อความหมายเหตุ (ว่างถ้าส่งสำเร็จหรือไม่มีรายการ)"""
+def send_inspection_alert(category, reporter, alert_lines, image_urls=None, image_err="", title=None):
+    """ส่งสรุปสถานะอุปกรณ์เข้า LINE กลุ่ม (ข้อความ + รูปอุปกรณ์ชำรุดถ้ามี) คืนข้อความหมายเหตุ (ว่างถ้าสำเร็จ)"""
     if not alert_lines:
         return ""
     try:
         cfg = get_iot_config()
-        text = (f"📋 แจ้งผลตรวจ{category}\nผู้ตรวจ: {reporter}\nเวลา: {get_now_str('%d/%m/%Y %H:%M')}\n"
-                + "\n".join(alert_lines))[:4800]
-        ok, info = send_line_message_obj({"type": "text", "text": text}, cfg["line_token"], cfg["line_group_id"])
-        return "" if ok else f" (แต่ส่งแจ้ง LINE ไม่สำเร็จ: {info})"
+        lines = list(alert_lines)
+        if image_err:
+            lines.append("📷 รูปอุปกรณ์ชำรุดดูได้ในหัวข้อ 'อุปกรณ์ชำรุด' ของระบบ")
+        head = title or f"📋 แจ้งผลตรวจ{category}"
+        text = (f"{head}\nผู้ดำเนินการ: {reporter}\nเวลา: {get_now_str('%d/%m/%Y %H:%M')}\n" + "\n".join(lines))[:4800]
+        messages = [{"type": "text", "text": text}]
+        for u in (image_urls or [])[:8]:
+            messages.append({"type": "image", "originalContentUrl": u, "previewImageUrl": u})
+        fail = ""
+        for i in range(0, len(messages), 5):  # LINE รับสูงสุด 5 ข้อความต่อการส่ง 1 ครั้ง
+            ok, info = send_line_message_obj(messages[i:i + 5], cfg["line_token"], cfg["line_group_id"])
+            if not ok:
+                fail = info
+                break
+        note = f" (แต่ส่งแจ้ง LINE ไม่สำเร็จ: {fail})" if fail else ""
+        if image_err:
+            note += f" (ส่งรูปเข้า LINE ไม่ได้: {image_err})"
+        return note
     except Exception as e:
         return f" (แต่ส่งแจ้ง LINE ไม่สำเร็จ: {e})"
 
@@ -2944,7 +3016,11 @@ def _render_defect_manage_actions(rec, ctx_key):
         log_audit("DEFECT_REPAIRED", "defective_items", detail=f"#{sel_id} {rec['item_name']} x{rec['quantity']}")
         get_defective_list.clear()
         refresh_items()
-        done("บันทึกว่าซ่อมแล้ว และคืนจำนวนเข้าคลังเรียบร้อย")
+        line_note = send_inspection_alert(
+            "", st.session_state.username,
+            [f"✅ ซ่อมแล้ว กลับมาใช้งานปกติ: {rec['item_name']} {rec['quantity']} ชิ้น (คืนเข้าคลัง)"],
+            title="🔧 อัปเดตสถานะอุปกรณ์ชำรุด")
+        done("บันทึกว่าซ่อมแล้ว และคืนจำนวนเข้าคลังเรียบร้อย" + line_note)
     if c2.button("🗑️ ตัดจำหน่าย (ไม่คืนสต็อก)", use_container_width=True, key=f"defect_scrap_{ctx_key}_{sel_id}"):
         db.defective_items.update_one({"id": sel_id}, {"$set": {
             "status": "ตัดจำหน่าย", "resolved_by": st.session_state.username,
@@ -3311,7 +3387,7 @@ def _render_tech_inspection_tab(tech_category_choice):
                                     if new_q < cur_q:
                                         changes_list.append({"item_id": int(item_id), "name": item_name, "old_qty": cur_q, "new_qty": new_q, "reason": "ปรับสต็อก"})
                                 else:
-                                    ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(int(item_id), item_name, "อุปกรณ์ช่าง", orig_q, cur_q, data)
+                                    ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(int(item_id), item_name, "อุปกรณ์ช่าง", orig_q, cur_q, data, str(row_map.loc[item_id, 'status']))
                                     bulk_operations.extend(ops_i)
                                     if summ_i: flagged_summaries.append(summ_i)
                                     if chg_i: changes_list.append(chg_i)
@@ -3324,7 +3400,7 @@ def _render_tech_inspection_tab(tech_category_choice):
                             summary_details = ", ".join(flagged_summaries) if flagged_summaries else "ปกติทุกรายการ"
                             insp_id = get_next_sequence("inspections_id")
                             reporter = get_display_name(st.session_state.username)
-                            store_defect_records(defect_jobs, reporter, insp_id)
+                            defect_imgs, img_err = store_defect_records(defect_jobs, reporter, insp_id)
                             save_inspection_once({
                                 "id": insp_id,
                                 "tech_name": st.session_state.username,
@@ -3335,7 +3411,7 @@ def _render_tech_inspection_tab(tech_category_choice):
                                 "changes": changes_list,
                                 "photos": "|||".join(photos_b64)
                             })
-                            line_note = send_inspection_alert("อุปกรณ์ช่าง", reporter, alert_lines)
+                            line_note = send_inspection_alert("อุปกรณ์ช่าง", reporter, alert_lines, defect_imgs, img_err)
 
                         refresh_items()
                         get_inspection_count.clear()
@@ -3393,7 +3469,7 @@ def _render_tech_inspection_tab(tech_category_choice):
                             old_q = int(row_map.loc[rid, 'quantity'])
                             if rid in pool_reports:
                                 ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(
-                                    rid, name_i, "อุปกรณ์สระว่ายน้ำ", int(row_map.loc[rid, 'orig_quantity']), old_q, pool_reports[rid])
+                                    rid, name_i, "อุปกรณ์สระว่ายน้ำ", int(row_map.loc[rid, 'orig_quantity']), old_q, pool_reports[rid], str(row_map.loc[rid, 'status']))
                                 bulk_pool_ops.extend(ops_i)
                                 if summ_i: pool_summaries.append(summ_i)
                                 if chg_i: pool_changes.append(chg_i)
@@ -3416,7 +3492,7 @@ def _render_tech_inspection_tab(tech_category_choice):
                         summary_note = "อัปเดตจำนวนอุปกรณ์สระว่ายน้ำ" + (f" | การเปลี่ยนแปลง: {', '.join(pool_summaries)}" if pool_summaries else "")
                         insp_id = get_next_sequence("inspections_id")
                         reporter = get_display_name(st.session_state.username)
-                        store_defect_records(defect_jobs, reporter, insp_id)
+                        defect_imgs, img_err = store_defect_records(defect_jobs, reporter, insp_id)
                         inspection_saved = save_inspection_once({
                             "id": insp_id,
                             "tech_name": st.session_state.username,
@@ -3427,7 +3503,7 @@ def _render_tech_inspection_tab(tech_category_choice):
                             "changes": pool_changes,
                             "photos": "|||".join(photos_b64)
                         })
-                        line_note = send_inspection_alert("อุปกรณ์สระว่ายน้ำ", reporter, alert_lines)
+                        line_note = send_inspection_alert("อุปกรณ์สระว่ายน้ำ", reporter, alert_lines, defect_imgs, img_err)
 
                     refresh_items()
                     get_inspection_count.clear()
@@ -3987,7 +4063,7 @@ if st.session_state.role == ROLE_ADMIN:
                                     if new_q < cur_q:
                                         adm_changes.append({"item_id": rid, "name": item_name, "old_qty": cur_q, "new_qty": new_q, "reason": "ปรับสต็อก"})
                                 else:
-                                    ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(rid, item_name, "อุปกรณ์ช่าง", orig_q, cur_q, adm_reports[rid])
+                                    ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(rid, item_name, "อุปกรณ์ช่าง", orig_q, cur_q, adm_reports[rid], str(row['status']))
                                     bulk_ops.extend(ops_i)
                                     if summ_i: summaries.append(summ_i)
                                     if chg_i: adm_changes.append(chg_i)
@@ -3997,7 +4073,7 @@ if st.session_state.role == ROLE_ADMIN:
                                 db.items.bulk_write(bulk_ops, ordered=False)
                             insp_id = get_next_sequence("inspections_id")
                             reporter = f"{st.session_state.username} (Admin)"
-                            store_defect_records(defect_jobs, reporter, insp_id)
+                            defect_imgs, img_err = store_defect_records(defect_jobs, reporter, insp_id)
                             save_inspection_once({
                                 "id": insp_id,
                                 "tech_name": reporter,
@@ -4008,7 +4084,7 @@ if st.session_state.role == ROLE_ADMIN:
                                 "changes": adm_changes,
                                 "photos": ""
                             })
-                            line_note = send_inspection_alert("อุปกรณ์ช่าง", reporter, alert_lines)
+                            line_note = send_inspection_alert("อุปกรณ์ช่าง", reporter, alert_lines, defect_imgs, img_err)
                             refresh_items()
                             clear_inspection_cache()
                             clear_inspection_widget_state()
@@ -4038,7 +4114,7 @@ if st.session_state.role == ROLE_ADMIN:
                                 old_q = int(row_map.loc[rid, 'quantity'])
                                 if rid in adm_pool_reports:
                                     ops_i, summ_i, chg_i, alert_i, job_i = apply_tool_report(
-                                        rid, name_i, "อุปกรณ์สระว่ายน้ำ", int(row_map.loc[rid, 'orig_quantity']), old_q, adm_pool_reports[rid])
+                                        rid, name_i, "อุปกรณ์สระว่ายน้ำ", int(row_map.loc[rid, 'orig_quantity']), old_q, adm_pool_reports[rid], str(row_map.loc[rid, 'status']))
                                     bulk_pool_ops.extend(ops_i)
                                     if summ_i: pool_summaries.append(summ_i)
                                     if chg_i: adm_pool_changes.append(chg_i)
@@ -4055,7 +4131,7 @@ if st.session_state.role == ROLE_ADMIN:
                                 db.items.bulk_write(bulk_pool_ops, ordered=False)
                             insp_id = get_next_sequence("inspections_id")
                             reporter = f"{st.session_state.username} (Admin)"
-                            store_defect_records(defect_jobs, reporter, insp_id)
+                            defect_imgs, img_err = store_defect_records(defect_jobs, reporter, insp_id)
                             save_inspection_once({
                                 "id": insp_id,
                                 "tech_name": reporter,
@@ -4066,7 +4142,7 @@ if st.session_state.role == ROLE_ADMIN:
                                 "changes": adm_pool_changes,
                                 "photos": ""
                             })
-                            line_note = send_inspection_alert("อุปกรณ์สระว่ายน้ำ", reporter, alert_lines)
+                            line_note = send_inspection_alert("อุปกรณ์สระว่ายน้ำ", reporter, alert_lines, defect_imgs, img_err)
                             refresh_items()
                             clear_inspection_cache()
                             clear_inspection_widget_state()
