@@ -197,7 +197,14 @@ def init_mongo():
     database.transactions.create_index("borrow_request_id", unique=True, sparse=True)
     database.inspections.create_index("id")
     database.inspections.create_index("submission_key", unique=True, sparse=True)
+    database.inspections.create_index([("category", 1), ("inspection_date", 1)])  # นับรอบตรวจต่อวัน
+    database.inspections.create_index("inspection_date")  # ตรวจการส่งผลตามช่วงกะ
+    database.defective_items.create_index("id")
+    database.defective_items.create_index([("item_id", 1), ("status", 1)])  # เช็คล็อกอุปกรณ์ชำรุด
+    database.transactions.create_index([("status", 1), ("id", -1)])  # รายการที่กำลังยืม
     database.requisition_requests.create_index("id")
+    database.requisition_requests.create_index([("status", 1), ("id", -1)])  # คำขอรออนุมัติ
+    database.requisition_requests.create_index([("tech_name", 1), ("id", -1)])  # ประวัติคำขอของช่าง
     database.tech_users.create_index("username")
     database.settings.create_index("key")
     database.sessions.create_index("token", unique=True)
@@ -849,7 +856,9 @@ def get_pending_reqs():
 
 @st.cache_data(ttl=15, show_spinner=False)
 def get_inspection_count(category, today_str):
-    return db.inspections.count_documents({"category": category, "inspection_date": {"$regex": f"^{today_str}"}})
+    # ใช้ช่วงสตริง (ขึ้นต้นด้วยวันที่) แทน $regex เพื่อให้ใช้ index (category, inspection_date) ได้
+    return db.inspections.count_documents({"category": category,
+                                           "inspection_date": {"$gte": today_str, "$lt": today_str + "\uffff"}})
 
 @st.cache_data(ttl=30, show_spinner=False)
 def get_tx_history(limit=5000):
@@ -2494,7 +2503,7 @@ def migrate_pool_hose_items_v2():
         db.settings.update_one({"key": "migration_pool_hoses_v2"},
                                 {"$set": {"value": "done", "at": get_now_str()}}, upsert=True)
         get_items_df.clear()
-        get_defective_list.clear()
+        clear_defect_cache()
         return "migrated"
     except Exception:
         return "error"
@@ -2982,8 +2991,8 @@ def is_defect_locked(row):
     try:
         rid = int(row.get("id", -1))
         # ตรวจจากทะเบียนจริง (ไม่อิงจำนวนคงเหลือ เพราะแม้ยังเหลือชิ้นปกติก็ห้ามส่งรายงานชำรุดซ้ำ)
-        pending = db.defective_items.find_one({"item_id": rid, "status": "รอดำเนินการ"}, {"_id": 1})
-        if pending:
+        # ใช้ชุด item_id ที่แคชไว้ แทนการ query ฐานข้อมูลทีละรายการทุกครั้งที่หน้ารัน
+        if rid in get_pending_defect_item_ids():
             return True
         base = str(row.get("status", "")).split(" (")[0].strip()
         return base == "ชำรุด"
@@ -3332,7 +3341,7 @@ def store_defect_records(jobs, reporter, insp_id):
         if err:
             errs.append(err)
     if jobs:
-        get_defective_list.clear()
+        clear_defect_cache()
     return all_urls, "; ".join(dict.fromkeys(errs))
 
 def send_inspection_alert(category, reporter, alert_lines, image_urls=None, image_err="", title=None):
@@ -3366,6 +3375,21 @@ def send_inspection_alert(category, reporter, alert_lines, image_urls=None, imag
 def get_defective_list():
     return list(db.defective_items.find({}, {"_id": 0, "photos": 0}).sort("id", -1).limit(500))
 
+@st.cache_data(ttl=30, show_spinner=False)
+def get_pending_defect_item_ids():
+    """ชุด item_id ที่มีรายการชำรุด 'รอดำเนินการ' (query ครั้งเดียว ใช้เช็คล็อกทุกรายการ)"""
+    ids = set()
+    for v in db.defective_items.distinct("item_id", {"status": "รอดำเนินการ"}):
+        try:
+            ids.add(int(v))
+        except (TypeError, ValueError):
+            pass
+    return frozenset(ids)
+
+def clear_defect_cache():
+    get_defective_list.clear()
+    get_pending_defect_item_ids.clear()
+
 @st.cache_data(ttl=600, max_entries=100, show_spinner=False)
 def get_defective_photos(defect_id):
     d = db.defective_items.find_one({"id": int(defect_id)}, {"_id": 0, "photos": 1}) or {}
@@ -3395,7 +3419,7 @@ def _restock_defect(rec, note, new_status, audit_action, line_text, done_text, r
             stock_update["$set"] = {"status": "ชำรุด"}
         db.items.update_one({"id": item_id}, stock_update)
     log_audit(audit_action, "defective_items", detail=f"#{sel_id} {rec['item_name']} x{qty}; repaired_photos={len(resolved_photos or [])}")
-    get_defective_list.clear()
+    clear_defect_cache()
     get_defective_photos.clear()
     refresh_items()
     # ส่งรูปหลังซ่อมเข้า LINE ด้วย (ใช้ URL สาธารณะของ Streamlit static serving)
@@ -3437,7 +3461,7 @@ def _render_defect_manage_actions(rec, ctx_key):
             "resolved_at": get_now_str(), "resolve_note": note
         }})
         log_audit("DEFECT_SCRAPPED", "defective_items", detail=f"#{sel_id} {rec['item_name']} x{rec['quantity']}")
-        get_defective_list.clear()
+        clear_defect_cache()
         refresh_items()
         done("บันทึกการตัดจำหน่ายเรียบร้อย (สถานะจะปลดล็อกเมื่อไม่มีรายการชำรุดค้างอยู่)")
 
