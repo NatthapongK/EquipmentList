@@ -2927,35 +2927,46 @@ def render_borrow_return_system():
         st.markdown("#### ประวัติการยืม-คืน")
         tx_history = build_tx_history_df()
         if not tx_history.empty:
-            tx_col1, tx_col2, tx_col3 = st.columns([2, 2, 1])
+            tx_col1, tx_col3 = st.columns([3, 1])
             tx_search = tx_col1.text_input("ค้นหาชื่อผู้ยืม/อุปกรณ์/ผู้บันทึก", key="borrow_history_search")
-            # ค่าเริ่มต้นแสดงประวัติทั้งหมด ผู้ใช้ติ๊กเลือกเพื่อกรองตามช่วงวันที่ยืมภายหลังได้
-            use_date_filter = tx_col2.checkbox("กรองตามช่วงวันที่ยืม", value=False, key="borrow_history_use_dates")
-            tx_dates = ()
-            if use_date_filter:
-                tx_dates = tx_col2.date_input(
-                    "ช่วงวันที่ยืม",
-                    value=(get_now_th().date() - timedelta(days=30), get_now_th().date()),
-                    key="borrow_history_dates",
-                )
             tx_status = tx_col3.selectbox("สถานะ", ["ทั้งหมด", "กำลังยืม", "คืนแล้ว"], key="borrow_history_status")
 
             filtered_txs = tx_history.copy()
             if tx_search.strip():
                 searchable = filtered_txs.fillna("").astype(str).agg(" ".join, axis=1)
                 filtered_txs = filtered_txs[searchable.str.contains(re.escape(tx_search.strip()), case=False, na=False)]
-            if isinstance(tx_dates, (tuple, list)) and len(tx_dates) == 2:
-                tx_start, tx_end = tx_dates
-                borrow_dates = pd.to_datetime(filtered_txs["วันที่ยืม"], errors="coerce").dt.date
-                filtered_txs = filtered_txs[(borrow_dates >= tx_start) & (borrow_dates <= tx_end)]
-            elif isinstance(tx_dates, (tuple, list)) and len(tx_dates) == 1:
-                borrow_dates = pd.to_datetime(filtered_txs["วันที่ยืม"], errors="coerce").dt.date
-                filtered_txs = filtered_txs[borrow_dates == tx_dates[0]]
             if tx_status != "ทั้งหมด":
                 filtered_txs = filtered_txs[filtered_txs["สถานะ"] == tx_status]
 
-            st.caption(f"พบ {len(filtered_txs)} รายการ จากประวัติ {len(tx_history)} รายการที่โหลด")
-            st.dataframe(filtered_txs, use_container_width=True, hide_index=True)
+            # แบ่งหน้า: หน้าละ 50 รายการ เรียงล่าสุดก่อน (ข้อมูลเรียงตามรหัสจากมากไปน้อยอยู่แล้ว)
+            page_size = 50
+            total_rows = len(filtered_txs)
+            total_pages = max(1, -(-total_rows // page_size))
+            filter_sig = (tx_search.strip(), tx_status)
+            if st.session_state.get("borrow_history_filter_sig") != filter_sig:
+                st.session_state["borrow_history_filter_sig"] = filter_sig
+                st.session_state["borrow_history_page"] = 0  # เปลี่ยนตัวกรองแล้วกลับไปหน้าล่าสุด
+            page = min(st.session_state.get("borrow_history_page", 0), total_pages - 1)
+            start_i = page * page_size
+            page_txs = filtered_txs.iloc[start_i:start_i + page_size]
+
+            if total_rows:
+                st.caption(f"แสดงรายการที่ {start_i + 1}-{start_i + len(page_txs)} จาก {total_rows} รายการ "
+                           f"(หน้า {page + 1}/{total_pages})")
+            else:
+                st.caption("ไม่พบรายการตามเงื่อนไขที่เลือก")
+            st.dataframe(page_txs, use_container_width=True, hide_index=True)
+
+            nav_newer, nav_info, nav_older = st.columns([1, 1, 1])
+            if nav_newer.button("⬅️ รายการใหม่กว่า", key="borrow_history_newer", use_container_width=True, disabled=page <= 0):
+                st.session_state["borrow_history_page"] = page - 1
+                st.rerun()
+            nav_info.markdown(f"<div style='text-align:center;padding-top:.45rem'>หน้า {page + 1} / {total_pages}</div>",
+                              unsafe_allow_html=True)
+            if nav_older.button("รายการก่อนหน้า ➡️", key="borrow_history_older", use_container_width=True,
+                                disabled=page >= total_pages - 1):
+                st.session_state["borrow_history_page"] = page + 1
+                st.rerun()
             csv_data = filtered_txs.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
                 "⬇️ ดาวน์โหลดผลลัพธ์เป็น CSV",
