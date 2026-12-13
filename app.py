@@ -3117,9 +3117,59 @@ def _build_line_static_url(base, filename):
         prefix = path + "/app/static"
     return f"{parsed.scheme}://{parsed.netloc}{prefix}/line_images/{filename}"
 
-
-from image_line_mongo_service import upload_image_to_imgbb, save_image_record_to_mongo
-
+def publish_line_images(b64_list, prefix):
+    """บันทึกรูปลง static/line_images และตรวจ URL สาธารณะก่อนนำไปส่ง LINE"""
+    if not b64_list:
+        return [], ""
+    if requests is None:
+        return [], "requests library not installed"
+    base = _line_image_base_url()
+    if not base:
+        return [], "ยังไม่ได้ตั้ง [iot].line_image_base_url ใน Secrets"
+    try:
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        folder = os.path.join(app_dir, "static", "line_images")
+        os.makedirs(folder, exist_ok=True)
+        now = time.time()
+        for fn in os.listdir(folder):
+            fp = os.path.join(folder, fn)
+            if os.path.isfile(fp) and now - os.path.getmtime(fp) > LINE_IMAGE_KEEP_DAYS * 86400:
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
+        urls = []
+        for n, b64 in enumerate(b64_list, 1):
+            raw = b64_to_bytes(b64)
+            if not raw:
+                continue
+            fn = f"{prefix}_{n}_{secrets.token_hex(8)}.jpg"
+            fp = os.path.join(folder, fn)
+            with open(fp, "wb") as fh:
+                fh.write(raw)
+            urls.append(_build_line_static_url(base, fn))
+        if not urls:
+            return [], "ไม่มีข้อมูลรูปภาพที่สามารถแปลงได้"
+        # ทดสอบจาก URL จริง พร้อมรายงานสาเหตุที่ชัดเจนเพื่อแก้ Secrets ได้ตรงจุด
+        test_url = urls[0]
+        r = requests.get(test_url, timeout=12, allow_redirects=True,
+                         headers={"User-Agent": "KAVE-TOWN-SHIFT-ImageCheck/1.0"}, stream=True)
+        status = r.status_code
+        ctype = r.headers.get("Content-Type", "")
+        final_url = r.url
+        sample = ""
+        if status != 200 or "image/" not in ctype.lower():
+            try:
+                sample = (r.raw.read(180) or b"").decode("utf-8", errors="replace").replace("\n", " ")
+            except Exception:
+                pass
+        r.close()
+        if status != 200 or "image/" not in ctype.lower():
+            return [], (f"ตรวจ URL รูปไม่ผ่าน: HTTP {status}, Content-Type={ctype}, URL={final_url}. "
+                         f"ตรวจว่า Secrets line_image_base_url เป็นโดเมนแอป HTTPS และมี [server] enableStaticServing=true. {sample}")
+        return urls, ""
+    except Exception as e:
+        return [], f"สร้าง/ตรวจ URL รูปไม่สำเร็จ: {type(e).__name__}: {e}"
 
 def store_defect_records(jobs, reporter, insp_id):
     """บันทึกรายการอุปกรณ์ชำรุด (รูป + รายละเอียด) ลงทะเบียน คืน (URL รูปสำหรับส่ง LINE, ข้อความผิดพลาดของการส่งรูป)"""
