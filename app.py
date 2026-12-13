@@ -160,7 +160,9 @@ DEFAULT_INITIAL_ITEMS = [
     ("ชุดทดสอบคลอรีนและ PH", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 2, "ปกติ", "-", None),
     ("ขวดน้ำยาคลอรีน", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 3, "ปกติ", "-", None),
     ("ขวดน้ำยาpH", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 3, "ปกติ", "-", None),
-    ("สายดูดตะกอน สั้น+ยาว", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 1, "ปกติ", "-", None),
+    ("สายดูดตะกอนสั้น", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 1, "ปกติ", "-", None),
+    ("สายดูดตะกอนยาว", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 1, "ปกติ", "-", None),
+    ("หัวดูดตะกอน", "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์", 1, "ปกติ", "-", None),
 ]
 
 def build_default_docs():
@@ -2412,6 +2414,92 @@ def migrate_plaintext_tech_passwords():
     return converted
 
 migrate_plaintext_tech_passwords()
+
+@st.cache_resource(show_spinner=False)
+def migrate_pool_hose_items():
+    """ปรับรายการในฐานข้อมูลเดิม (ทำครั้งเดียว): 80 สายดูดตะกอนสั้น, 81 สายดูดตะกอนยาว (ชำรุดอยู่ตอนนี้), 82 หัวดูดตะกอน
+    - เปลี่ยนชื่อรายการ 80 เฉพาะเมื่อยังเป็น 'สายดูดตะกอน สั้น+ยาว'
+    - สร้าง 81 เป็นสถานะชำรุด (จำนวน 0) พร้อมรายการในทะเบียนอุปกรณ์ชำรุดให้แอดมินดำเนินการ
+    - สร้าง 82 ถ้ายังไม่มี และจดบันทึกว่าทำแล้ว จะไม่สร้างซ้ำถ้าแอดมินลบทิ้งภายหลัง"""
+    try:
+        if db.settings.find_one({"key": "migration_pool_hoses_v1"}):
+            return "already"
+        cat, sub = "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์"
+        it80 = db.items.find_one({"id": 80}, {"_id": 0, "name": 1})
+        if it80 and it80.get("name") == "สายดูดตะกอน สั้น+ยาว":
+            db.items.update_one({"id": 80}, {"$set": {"name": "สายดูดตะกอนสั้น"}})
+
+        def ensure(item_id, name, qty, status):
+            if db.items.find_one({"$or": [{"id": item_id}, {"name": name}]}, {"_id": 1}):
+                return False
+            db.items.insert_one({"id": item_id, "name": name, "category": cat, "subcategory": sub, "quantity": qty,
+                                 "orig_quantity": qty, "status": status, "alert_zero": 0, "note": "-", "image": None})
+            return True
+
+        created81 = ensure(81, "สายดูดตะกอนยาว", 0, "ชำรุด")
+        ensure(82, "หัวดูดตะกอน", 1, "ปกติ")
+        if created81:
+            db.defective_items.insert_one({
+                "id": get_next_sequence("defective_items_id"), "item_id": 81, "item_name": "สายดูดตะกอนยาว", "category": cat,
+                "quantity": 1, "remaining_after": 0, "detail": "ชำรุด (บันทึกตั้งต้นโดยระบบ รอแอดมินซ่อมหรืออนุมัติเบิกใหม่)",
+                "photos": "", "reported_by": "ระบบ (ตั้งค่าเริ่มต้น)", "reported_at": get_now_str(),
+                "status": "รอดำเนินการ", "inspection_id": None,
+            })
+        db.counters.update_one({"_id": "items_id"}, {"$max": {"seq": 82}}, upsert=True)
+        db.settings.update_one({"key": "migration_pool_hoses_v1"}, {"$set": {"value": "done", "at": get_now_str()}}, upsert=True)
+        get_items_df.clear()
+        return "migrated"
+    except Exception:
+        return "error"  # แคชผลนี้ไว้ในโปรเซสนี้ ลองใหม่เมื่อรีสตาร์ทแอป
+
+migrate_pool_hose_items()
+
+@st.cache_resource(show_spinner=False)
+def migrate_pool_hose_items_v2():
+    """ยืนยันชื่อและสถานะรายการ 80-82 ให้ตรงตามที่กำหนด โดยไม่สร้างรายการซ้ำ"""
+    try:
+        if db.settings.find_one({"key": "migration_pool_hoses_v2"}):
+            return "already"
+        cat, sub = "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์"
+        definitions = {
+            80: ("สายดูดตะกอนสั้น", None, None),
+            81: ("สายดูดตะกอนยาว", 0, "ชำรุด"),
+            82: ("หัวดูดตะกอน", None, None),
+        }
+        for item_id, (name, qty, status) in definitions.items():
+            doc = db.items.find_one({"id": item_id}, {"_id": 1})
+            if not doc:
+                initial_qty = 0 if item_id == 81 else (1 if item_id == 82 else 1)
+                db.items.insert_one({"id": item_id, "name": name, "category": cat, "subcategory": sub,
+                                     "quantity": initial_qty, "orig_quantity": initial_qty,
+                                     "status": "ชำรุด" if item_id == 81 else "ปกติ",
+                                     "alert_zero": 0, "note": "-", "image": None})
+            else:
+                fields = {"name": name, "category": cat, "subcategory": sub}
+                if qty is not None:
+                    fields.update({"quantity": qty, "orig_quantity": qty, "status": status})
+                db.items.update_one({"id": item_id}, {"$set": fields})
+        # รายการ 81 ต้องมีรายการชำรุดค้างไว้ให้แอดมินซ่อมหรืออนุมัติเบิกทดแทน
+        pending81 = db.defective_items.find_one({"item_id": 81, "status": "รอดำเนินการ"}, {"_id": 1})
+        if not pending81:
+            db.defective_items.insert_one({
+                "id": get_next_sequence("defective_items_id"), "item_id": 81,
+                "item_name": "สายดูดตะกอนยาว", "category": cat, "quantity": 1,
+                "remaining_after": 0,
+                "detail": "ชำรุด (รายการตั้งต้น) รอแอดมินซ่อมหรืออนุมัติเบิกใหม่",
+                "photos": "", "reported_by": "ระบบ (ตั้งค่าเริ่มต้น)",
+                "reported_at": get_now_str(), "status": "รอดำเนินการ", "inspection_id": None,
+            })
+        db.counters.update_one({"_id": "items_id"}, {"$max": {"seq": 82}}, upsert=True)
+        db.settings.update_one({"key": "migration_pool_hoses_v2"},
+                                {"$set": {"value": "done", "at": get_now_str()}}, upsert=True)
+        get_items_df.clear()
+        get_defective_list.clear()
+        return "migrated"
+    except Exception:
+        return "error"
+
+migrate_pool_hose_items_v2()
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.role = None
@@ -2814,9 +2902,32 @@ def item_status_badge(current_status, borrow_qty, borrower_info=""):
         return "🟠", "[อุปกรณ์หมด]"
     return "🔴", f"[{current_status}]"
 
+def is_defect_locked(row):
+    """ล็อกอุปกรณ์ที่มีรายการชำรุดรอดำเนินการ: ช่างห้ามเปลี่ยนสถานะ/แนบรูปซ้ำ
+    ปลดล็อกได้เมื่อแอดมินซ่อมหรืออนุมัติเบิกทดแทนจนปิดรายการชำรุดแล้วเท่านั้น"""
+    try:
+        rid = int(row.get("id", -1))
+        # ตรวจจากทะเบียนจริง (ไม่อิงจำนวนคงเหลือ เพราะแม้ยังเหลือชิ้นปกติก็ห้ามส่งรายงานชำรุดซ้ำ)
+        pending = db.defective_items.find_one({"item_id": rid, "status": "รอดำเนินการ"}, {"_id": 1})
+        if pending:
+            return True
+        base = str(row.get("status", "")).split(" (")[0].strip()
+        return base == "ชำรุด"
+    except (TypeError, ValueError):
+        return False
+
 def render_item_status_inputs(rid, row, current_status, borrow_qty):
     """ช่องตรวจสถานะของอุปกรณ์ 1 ชิ้น (ใช้ร่วมกันทั้งเครื่องมือช่างและอุปกรณ์สระที่ตรวจแบบเครื่องมือ)"""
+    if is_defect_locked(row):
+        st.warning("🔒 อุปกรณ์นี้แจ้งชำรุดครบทุกชิ้นแล้ว สถานะถูกล็อกไว้ รอแอดมินดำเนินการ "
+                   "(ซ่อมแล้ว หรืออนุมัติเบิกอุปกรณ์ใหม่) จึงจะเพิ่มจำนวนและกลับเป็นปกติ ไม่ต้องตรวจหรือแนบรูปซ้ำ")
+        rec = next((r for r in get_defective_list() if int(r.get("item_id", -1)) == rid and r.get("status") == "รอดำเนินการ"), None)
+        if rec:
+            st.caption(f"อาการที่แจ้งไว้: {rec.get('detail', '-')} · แจ้งโดย {rec.get('reported_by', '-')} · {str(rec.get('reported_at', ''))[:16]}")
+        return
     base_st = current_status.split(" (")[0] if "(" in current_status else current_status
+    if base_st == "ชำรุด":
+        base_st = "ปกติ"  # ยังมีจำนวนคงเหลือ = ชิ้นที่เหลือปกติ (ชิ้นที่ชำรุดอยู่ในทะเบียนอุปกรณ์ชำรุดแล้ว)
     if borrow_qty > 0:
         base_st = "ยืม"
     def_idx = TOOL_STATUS_OPTIONS.index(base_st) if base_st in TOOL_STATUS_OPTIONS else 0
@@ -2842,6 +2953,9 @@ def render_item_status_inputs(rid, row, current_status, borrow_qty):
 
 def collect_tool_report(rid, row):
     """อ่านค่าที่กรอกของอุปกรณ์แบบเครื่องมือ 1 ชิ้น คืน (รายงาน, ข้อความผิดพลาดหรือว่าง)"""
+    if is_defect_locked(row):
+        return {"type": "tool", "locked": True, "flagged": False, "status": "ชำรุด", "detail": "", "qty": 1,
+                "defect_detail": "", "defect_files": []}, ""
     sel = st.session_state.get(f"status_sel_{rid}", "ปกติ")
     rep = {
         "type": "tool", "flagged": sel != "ปกติ", "status": sel,
@@ -2872,6 +2986,8 @@ def apply_tool_report(rid, name, category, orig_q, cur_q, data, prev_status="ป
     - กำลังใช้งาน/หมด: แจ้ง LINE เฉพาะครั้งแรกที่สถานะเปลี่ยน (ถ้าสถานะเดิมอยู่แล้วจะไม่แจ้งซ้ำ)
     - กลับมาปกติ: แจ้ง LINE 1 ครั้งเมื่อสถานะเดิมเป็นกำลังใช้งาน/หมด (กรณีชำรุด แจ้งตอนแอดมินบันทึก 'ซ่อมแล้ว')"""
     UpdateOne = pymongo.operations.UpdateOne
+    if data.get("locked"):  # ชำรุดครบทุกชิ้นและรอแอดมิน: ไม่แก้ไข ไม่แจ้งซ้ำ ไม่สร้างรายการชำรุดซ้ำ
+        return [], None, None, None, None
     prev_base = _base_status(prev_status)
     if not data["flagged"]:
         recovered = f"✅ กลับมาปกติ: {name} (เดิม: {prev_base})" if prev_base in LINE_ALERT_STATUSES else None
@@ -2880,7 +2996,8 @@ def apply_tool_report(rid, name, category, orig_q, cur_q, data, prev_status="ป
     if st_ == "ชำรุด":
         q_def = max(1, min(int(data["qty"]), orig_q))
         new_orig = max(0, orig_q - q_def)
-        ops = [UpdateOne({"id": rid}, {"$set": {"status": "ปกติ" if new_orig > 0 else "ชำรุด",
+        # มีรายการชำรุดค้างอยู่ ให้คงสถานะชำรุดเสมอ แม้ยังเหลือจำนวนชิ้นอื่นในคลัง
+        ops = [UpdateOne({"id": rid}, {"$set": {"status": "ชำรุด",
                                                   "quantity": new_orig, "orig_quantity": new_orig}})]
         summary = f"{name}: ชำรุด {q_def} ชิ้น ({data['defect_detail']})"
         change = {"item_id": rid, "name": name, "old_qty": cur_q, "new_qty": new_orig, "reason": "ชำรุด"} if new_orig < cur_q else None
@@ -2998,42 +3115,71 @@ def get_defective_photos(defect_id):
     d = db.defective_items.find_one({"id": int(defect_id)}, {"_id": 0, "photos": 1}) or {}
     return [p for p in str(d.get("photos", "")).split("|||") if p]
 
+def _restock_defect(rec, note, new_status, audit_action, line_text, done_text, resolved_photos=None):
+    """ปิดรายการชำรุด คืนจำนวนเข้าคลัง เก็บรูปหลังซ่อม และแจ้ง LINE"""
+    sel_id = int(rec["id"])
+    item_id = int(rec["item_id"])
+    qty = int(rec.get("quantity", 0) or 0)
+    item = db.items.find_one({"id": item_id}, {"_id": 0, "status": 1})
+    # ปิดรายการก่อน แล้วคำนวณว่ามีรายการชำรุดอื่นค้างอยู่หรือไม่
+    upd_def = {"status": new_status, "resolved_by": st.session_state.username,
+               "resolved_at": get_now_str(), "resolve_note": note}
+    if resolved_photos:
+        upd_def["resolved_photos"] = "|||".join(resolved_photos)
+    closed = db.defective_items.update_one({"id": sel_id, "status": "รอดำเนินการ"}, {"$set": upd_def})
+    if not closed.modified_count:
+        st.warning("รายการนี้ถูกดำเนินการไปแล้ว กรุณารีเฟรชข้อมูล")
+        st.stop()
+    if item is not None:
+        pending_other = db.defective_items.find_one({"item_id": item_id, "status": "รอดำเนินการ"}, {"_id": 1})
+        stock_update = {"$inc": {"quantity": qty, "orig_quantity": qty}}
+        if not pending_other:
+            stock_update["$set"] = {"status": "ปกติ"}
+        else:
+            stock_update["$set"] = {"status": "ชำรุด"}
+        db.items.update_one({"id": item_id}, stock_update)
+    log_audit(audit_action, "defective_items", detail=f"#{sel_id} {rec['item_name']} x{qty}; repaired_photos={len(resolved_photos or [])}")
+    get_defective_list.clear()
+    get_defective_photos.clear()
+    refresh_items()
+    line_note = send_inspection_alert("", st.session_state.username, [line_text], title="🔧 อัปเดตสถานะอุปกรณ์ชำรุด")
+    done(done_text + line_note)
+
 def _render_defect_manage_actions(rec, ctx_key):
     sel_id = int(rec["id"])
     note = st.text_input("หมายเหตุการดำเนินการ (ไม่บังคับ)", key=f"defect_note_{ctx_key}_{sel_id}")
-    c1, c2 = st.columns(2)
+    repair_files = st.file_uploader(
+        "📸 แนบรูปภาพหลังซ่อม/รูปอุปกรณ์ที่แก้ไขแล้ว (สูงสุด 3 รูป)",
+        type=["jpg", "jpeg", "png"], accept_multiple_files=True,
+        key=f"defect_resolved_upload_{ctx_key}_{sel_id}"
+    )
+    c1, c2, c3 = st.columns(3)
     if c1.button("✅ ซ่อมแล้ว (คืนจำนวนเข้าคลัง)", type="primary", use_container_width=True, key=f"defect_fix_{ctx_key}_{sel_id}"):
-        item = db.items.find_one({"id": int(rec["item_id"])}, {"_id": 0, "status": 1})
-        if item is not None:
-            upd = {"$inc": {"quantity": int(rec["quantity"]), "orig_quantity": int(rec["quantity"])}}
-            if str(item.get("status", "")).startswith("ชำรุด"):
-                upd["$set"] = {"status": "ปกติ"}
-            db.items.update_one({"id": int(rec["item_id"])}, upd)
-        db.defective_items.update_one({"id": sel_id}, {"$set": {
-            "status": "ซ่อมแล้ว", "resolved_by": st.session_state.username,
-            "resolved_at": get_now_str(), "resolve_note": note
-        }})
-        log_audit("DEFECT_REPAIRED", "defective_items", detail=f"#{sel_id} {rec['item_name']} x{rec['quantity']}")
-        get_defective_list.clear()
-        refresh_items()
-        line_note = send_inspection_alert(
-            "", st.session_state.username,
-            [f"✅ ซ่อมแล้ว กลับมาใช้งานปกติ: {rec['item_name']} {rec['quantity']} ชิ้น (คืนเข้าคลัง)"],
-            title="🔧 อัปเดตสถานะอุปกรณ์ชำรุด")
-        done("บันทึกว่าซ่อมแล้ว และคืนจำนวนเข้าคลังเรียบร้อย" + line_note)
-    if c2.button("🗑️ ตัดจำหน่าย (ไม่คืนสต็อก)", use_container_width=True, key=f"defect_scrap_{ctx_key}_{sel_id}"):
-        db.defective_items.update_one({"id": sel_id}, {"$set": {
+        if not repair_files:
+            st.error("กรุณาแนบรูปภาพหลังซ่อมอย่างน้อย 1 รูปก่อนยืนยัน")
+        else:
+            fixed_b64 = [compress_image_to_base64(f, max_size=(1000, 1000), quality=75) for f in repair_files[:3]]
+            _restock_defect(rec, note, "ซ่อมแล้ว", "DEFECT_REPAIRED",
+                            f"✅ ซ่อมแล้ว กลับมาใช้งานปกติ: {rec['item_name']} {rec['quantity']} ชิ้น (คืนเข้าคลัง)",
+                            "บันทึกว่าซ่อมแล้ว แนบรูปหลังซ่อม และคืนจำนวนเข้าคลังเรียบร้อย", fixed_b64)
+    if c2.button("🆕 อนุมัติเบิกอุปกรณ์ใหม่ (เพิ่มจำนวน)", use_container_width=True, key=f"defect_new_{ctx_key}_{sel_id}"):
+        _restock_defect(rec, note, "เบิกทดแทนแล้ว", "DEFECT_REPLACED",
+                        f"🆕 อนุมัติเบิกอุปกรณ์ใหม่แล้ว กลับมาใช้งานปกติ: {rec['item_name']} {rec['quantity']} ชิ้น (เพิ่มเข้าระบบ)",
+                        "อนุมัติเบิกอุปกรณ์ใหม่ และเพิ่มจำนวนเข้าระบบเรียบร้อย")
+    if c3.button("🗑️ ตัดจำหน่าย (ไม่เพิ่มสต็อก)", use_container_width=True, key=f"defect_scrap_{ctx_key}_{sel_id}"):
+        db.defective_items.update_one({"id": sel_id, "status": "รอดำเนินการ"}, {"$set": {
             "status": "ตัดจำหน่าย", "resolved_by": st.session_state.username,
             "resolved_at": get_now_str(), "resolve_note": note
         }})
         log_audit("DEFECT_SCRAPPED", "defective_items", detail=f"#{sel_id} {rec['item_name']} x{rec['quantity']}")
         get_defective_list.clear()
-        done("บันทึกการตัดจำหน่ายเรียบร้อย")
+        refresh_items()
+        done("บันทึกการตัดจำหน่ายเรียบร้อย (สถานะจะปลดล็อกเมื่อไม่มีรายการชำรุดค้างอยู่)")
 
 def _render_defect_card(rec, can_manage, ctx_key):
     rid = int(rec["id"])
     st_val = rec.get("status", "รอดำเนินการ")
-    badge_color = {"รอดำเนินการ": "#f59e0b", "ซ่อมแล้ว": "#10b981", "ตัดจำหน่าย": "#ef4444"}.get(st_val, "#64748b")
+    badge_color = {"รอดำเนินการ": "#f59e0b", "ซ่อมแล้ว": "#10b981", "เบิกทดแทนแล้ว": "#38bdf8", "ตัดจำหน่าย": "#ef4444"}.get(st_val, "#64748b")
     photos = get_defective_photos(rid)
     with st.container(border=True):
         top_l, top_r = st.columns([3.5, 1.2])
@@ -3071,6 +3217,13 @@ def _render_defect_card(rec, can_manage, ctx_key):
                     st.image(b64_to_bytes(ph), caption=f"#{rid} · รูปที่ {i + 1}", use_container_width=True)
         else:
             st.caption("*(ไม่มีรูปภาพแนบ)*")
+        if rec.get("resolved_photos"):
+            st.markdown("**📸 รูปภาพหลังซ่อม/หลังดำเนินการ:**")
+            resolved_photos = [x for x in str(rec.get("resolved_photos", "")).split("|||") if x]
+            rcols = st.columns(min(len(resolved_photos), 3))
+            for i, ph in enumerate(resolved_photos):
+                with rcols[i % 3]:
+                    st.image(b64_to_bytes(ph), caption=f"หลังซ่อม · รูปที่ {i + 1}", use_container_width=True)
         if can_manage and st_val == "รอดำเนินการ":
             st.markdown("---")
             _render_defect_manage_actions(rec, f"{ctx_key}_card")
@@ -3081,13 +3234,13 @@ def render_defective_registry(can_manage, ctx_key="default"):
     records = get_defective_list()
     total_n = len(records)
     pending_n = sum(1 for r in records if r.get("status") == "รอดำเนินการ")
-    fixed_n = sum(1 for r in records if r.get("status") == "ซ่อมแล้ว")
+    fixed_n = sum(1 for r in records if r.get("status") in ("ซ่อมแล้ว", "เบิกทดแทนแล้ว"))
     scrapped_n = sum(1 for r in records if r.get("status") == "ตัดจำหน่าย")
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("ประวัติชำรุดทั้งหมด", f"{total_n} รายการ")
     m2.metric("รอดำเนินการ", f"{pending_n} รายการ")
-    m3.metric("ซ่อมแล้ว (คืนคลัง)", f"{fixed_n} รายการ")
+    m3.metric("ซ่อม/เบิกใหม่แล้ว", f"{fixed_n} รายการ")
     m4.metric("ตัดจำหน่าย", f"{scrapped_n} รายการ")
 
     f1, f2, f3 = st.columns([2, 2, 1.3])
@@ -3096,7 +3249,7 @@ def render_defective_registry(can_manage, ctx_key="default"):
     with f2:
         status_pick = st.radio(
             "สถานะ",
-            ["ทั้งหมด", "รอดำเนินการ", "ซ่อมแล้ว", "ตัดจำหน่าย"],
+            ["ทั้งหมด", "รอดำเนินการ", "ซ่อมแล้ว", "เบิกทดแทนแล้ว", "ตัดจำหน่าย"],
             horizontal=True,
             key=f"defect_status_pick_{ctx_key}_{int(can_manage)}"
         )
@@ -3325,7 +3478,7 @@ def _render_tech_inspection_tab(tech_category_choice):
         if global_count >= total_allowed:
             st.error("⚠️ ครบโควตารอบการตรวจสำหรับวันนี้แล้ว (กรุณาติดต่อผู้ออกแบบ/ดูแลระบบเพื่อเพิ่มรอบตรวจพิเศษ)")
         else:
-            tools_all_df = items_df[(items_df['category'] == 'อุปกรณ์ช่าง') & (items_df['orig_quantity'] > 0)] if not items_df.empty else pd.DataFrame()
+            tools_all_df = items_df[(items_df['category'] == 'อุปกรณ์ช่าง') & ((items_df['orig_quantity'] > 0) | items_df['status'].astype(str).str.startswith('ชำรุด'))] if not items_df.empty else pd.DataFrame()
             if not tools_all_df.empty:
                 render_tool_inspection_list(tools_all_df)
 
@@ -3519,12 +3672,9 @@ def _render_tech_inspection_tab(tech_category_choice):
             st.info("ไม่มีอุปกรณ์สระว่ายน้ำในระบบ")
 
 if st.session_state.role == ROLE_ADMIN:
-    _pending_defect_cnt = sum(1 for _r in get_defective_list() if _r.get("status") == "รอดำเนินการ")
-    _defect_nav_label = f"🔧 3. อุปกรณ์ชำรุด & รูปภาพ ({_pending_defect_cnt})" if _pending_defect_cnt else "🔧 3. อุปกรณ์ชำรุด & รูปภาพ"
     ADMIN_NAV_ITEMS = [
         "📊 1. ภาพรวมระบบ (Overview)",
         "🛠️ 2. คลังอุปกรณ์ช่าง & สระว่ายน้ำ",
-        _defect_nav_label,
         "🗄️ 4. ควบคุมลิ้นชัก",
         "💧 5. Water Alarm System",
         "🚨 6. Fire Alarm System",
@@ -4020,7 +4170,7 @@ if st.session_state.role == ROLE_ADMIN:
 
             with tab_excel_import:
                 st.markdown("### ⚡ โหลดชุดข้อมูลตั้งต้นทั้งหมด (ลำดับใหม่)")
-                st.warning("การคลิกปุ่มนี้จะล้างข้อมูลอุปกรณ์เดิมและโหลดรายการตั้งต้น 79 รายการใหม่ทั้งหมด")
+                st.warning(f"การคลิกปุ่มนี้จะล้างข้อมูลอุปกรณ์เดิมและโหลดรายการตั้งต้น {len(DEFAULT_INITIAL_ITEMS)} รายการใหม่ทั้งหมด")
                 if st.button("🚀 รีเซ็ตและโหลดอุปกรณ์ทั้งหมดตามรายการตั้งต้น", type="primary"):
                     db.items.delete_many({})
                     db.items.insert_many(build_default_docs())
@@ -4248,7 +4398,12 @@ if st.session_state.role == ROLE_ADMIN:
                                     log_audit("REQUISITION_APPROVE", req["id"], before={"status": "รออนุมัติ", "quantity": current_stock}, after={"status": "อนุมัติ", "quantity": current_stock + int(req["quantity"])})
                                     refresh_items()
                                     clear_req_cache()
-                                    done(f"อนุมัติคำขอ #{req['id']} เรียบร้อยแล้ว")
+                                    req_line_note = send_inspection_alert(
+                                        "", st.session_state.username,
+                                        [f"📥 อนุมัติคำขอเพิ่มอุปกรณ์เข้าคลังแล้ว\nคำขอ #{req['id']}\nอุปกรณ์: {item_name}\nจำนวนที่เพิ่ม: {int(req['quantity'])} ชิ้น\nผู้ขอ: {get_display_name(req['tech_name'])}\nคงเหลือใหม่: {current_stock + int(req['quantity'])} ชิ้น"],
+                                        title="✅ อนุมัติคำขอเพิ่มอุปกรณ์"
+                                    )
+                                    done(f"อนุมัติคำขอ #{req['id']} เรียบร้อยแล้ว" + req_line_note)
                                 except ValueError as e:
                                     st.warning(str(e))
                                 except Exception as e:
@@ -4286,9 +4441,6 @@ if st.session_state.role == ROLE_ADMIN:
     # -----------------------------------------------------------------
     # MODULE 3: ESP8266 SMART DRAWER SERVO CONTROL
     # -----------------------------------------------------------------
-    elif selected_admin_module.startswith("🔧 3."):
-        render_defective_registry(True, ctx_key="admin_menu")
-
     elif selected_admin_module.startswith("🗄️ 4."):
         st.subheader("🗄️ ระบบควบคุมลิ้นชักอัจฉริยะ (ESP8266 Servo Controller)")
         st.caption(f"เชื่อมโยงกับบอร์ด ESP8266 (Pin D4 / GPIO2) · Command Topic: `{cfg_iot['topic_servo_cmd']}` · Status Topic: `{cfg_iot['topic_servo_status']}`")
@@ -5134,6 +5286,5 @@ elif st.session_state.role in TECH_ROLES:
         _render_tech_inspection_tab(tech_category_choice)
 
     render_sections([("📋 ตรวจสอบอุปกรณ์", _tech_inspect_section), ("📦 เบิกอุปกรณ์", _tech_withdraw_section),
-                     ("🔄 ระบบยืม-คืน อุปกรณ์", _tech_borrow_section),
-                     ("🔧 อุปกรณ์ชำรุด", lambda: render_defective_registry(st.session_state.get("original_role") == ROLE_ADMIN))],
+                     ("🔄 ระบบยืม-คืน อุปกรณ์", _tech_borrow_section)],
                     "tech_main_sel", _lite)
