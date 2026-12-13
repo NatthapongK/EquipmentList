@@ -658,7 +658,7 @@ class CentralIoTManager:
 SHIFT_WINDOWS = {  # กะ: (ชื่อกะ, เวลาเริ่มช่วงส่งผลตรวจ, เวลาสิ้นสุดช่วงส่งผลตรวจ)
     "1": ("กะ 1 (เช้า)", "08:00", "10:00"),
     "2": ("กะ 2 (บ่าย)", "14:00", "16:00"),
-    "3": ("กะ 3 (ดึก)", "23:00", "23:50"),
+    "3": ("กะ 3 (ดึก)", "23:00", "23:59"),
 }
 WEEKDAY_TH = ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"]
 SHIFT_ALERT_LATE_LIMIT_SEC = 3 * 3600  # ถ้าแอปเพิ่งเปิดหลังเลยช่วงไปนานกว่านี้ จะไม่ย้อนส่งแจ้งเตือนเก่า
@@ -719,30 +719,36 @@ def on_duty_techs(shift_key, date_str, weekday):
     return out
 
 def run_shift_checks(now, token, group_id):
-    """ตรวจทุกช่วงส่งผลตรวจของวันนี้: ถึงเวลาสิ้นสุดแล้วยังไม่มีผลตรวจ -> แท็กช่างกะนั้นเข้ากลุ่มไลน์ (ทำครั้งเดียวต่อช่วง)"""
-    today = now.strftime("%Y-%m-%d")
-    weekday = now.weekday()
+    """ตรวจทุกช่วงส่งผลตรวจ: ถึงเวลาสิ้นสุดแล้วยังไม่มีผลตรวจ -> แท็กช่างกะนั้นเข้ากลุ่มไลน์ (ทำครั้งเดียวต่อช่วง)
+    ตรวจทั้งเมื่อวานและวันนี้ เพราะช่วงที่จบ 23:59 จะถึงเวลาตรวจหลังเที่ยงคืน (กลายเป็นวันถัดไปแล้ว)"""
     done_now = []
-    for key, (label, s_hm, e_hm) in SHIFT_WINDOWS.items():
-        end_dt = datetime.strptime(f"{today} {e_hm}:59", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_TH)
-        if now < end_dt + timedelta(seconds=30):
-            continue  # ยังไม่ถึงเวลาตรวจ
-        log_key = f"{today}|{key}"
-        if db.shift_alert_log.find_one({"key": log_key}, {"_id": 1}):
-            continue  # ตรวจช่วงนี้ไปแล้ว
-        if (now - end_dt).total_seconds() > SHIFT_ALERT_LATE_LIMIT_SEC:
-            status, detail = "skipped_late", "แอปเพิ่งเริ่มทำงานหลังช่วงนี้เกินกำหนด จึงไม่ย้อนส่ง"
-        elif db.inspections.count_documents({"inspection_date": {"$gte": f"{today} {s_hm}:00", "$lte": f"{today} {e_hm}:59"}}):
-            status, detail = "ok", "มีการส่งผลตรวจในช่วงเวลาแล้ว"
-        else:
-            tagged = on_duty_techs(key, today, weekday)
-            if not tagged:
-                status, detail = "no_duty", "ไม่มีช่างประจำกะนี้ในวันนี้ (หรือหยุดประจำสัปดาห์)"
+    for day_offset in (1, 0):  # 1 = เมื่อวาน, 0 = วันนี้
+        day = now - timedelta(days=day_offset)
+        day_str = day.strftime("%Y-%m-%d")
+        weekday = day.weekday()
+        for key, (label, s_hm, e_hm) in SHIFT_WINDOWS.items():
+            end_dt = datetime.strptime(f"{day_str} {e_hm}:59", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_TH)
+            if now < end_dt + timedelta(seconds=30):
+                continue  # ยังไม่ถึงเวลาตรวจ
+            too_late = (now - end_dt).total_seconds() > SHIFT_ALERT_LATE_LIMIT_SEC
+            if day_offset and too_late:
+                continue  # ช่วงของเมื่อวานที่เลยกำหนดไปนานแล้ว ไม่ต้องบันทึกซ้ำ
+            log_key = f"{day_str}|{key}"
+            if db.shift_alert_log.find_one({"key": log_key}, {"_id": 1}):
+                continue  # ตรวจช่วงนี้ไปแล้ว
+            if too_late:
+                status, detail = "skipped_late", "แอปเพิ่งเริ่มทำงานหลังช่วงนี้เกินกำหนด จึงไม่ย้อนส่ง"
+            elif db.inspections.count_documents({"inspection_date": {"$gte": f"{day_str} {s_hm}:00", "$lte": f"{day_str} {e_hm}:59"}}):
+                status, detail = "ok", "มีการส่งผลตรวจในช่วงเวลาแล้ว"
             else:
-                status, detail = notify_shift_alert(label, s_hm, e_hm, today, tagged, token, group_id)
-        db.shift_alert_log.insert_one({"key": log_key, "date": today, "shift": key, "status": status,
-                                       "detail": detail, "at": now.strftime("%Y-%m-%d %H:%M:%S")})
-        done_now.append((key, status))
+                tagged = on_duty_techs(key, day_str, weekday)
+                if not tagged:
+                    status, detail = "no_duty", "ไม่มีช่างประจำกะนี้ในวันนี้ (หรือหยุดประจำสัปดาห์)"
+                else:
+                    status, detail = notify_shift_alert(label, s_hm, e_hm, day_str, tagged, token, group_id)
+            db.shift_alert_log.insert_one({"key": log_key, "date": day_str, "shift": key, "status": status,
+                                           "detail": detail, "at": now.strftime("%Y-%m-%d %H:%M:%S")})
+            done_now.append((key, status))
     return done_now
 
 def shift_alert_loop(token, group_id):
