@@ -2537,6 +2537,43 @@ def migrate_pool_hose_items_v3():
         return "error"
 
 migrate_pool_hose_items_v3()
+
+@st.cache_resource(show_spinner=False)
+def migrate_inventory_items_v4():
+    """เพิ่มรายการคลัง 84-86 เพียงครั้งเดียว โดยไม่ทับจำนวน/สถานะของรายการที่มีอยู่แล้ว"""
+    try:
+        if db.settings.find_one({"key": "migration_inventory_items_v4"}):
+            return "already"
+        definitions = {
+            84: "น้ำยาประสานท่อพีวีซี (PVC Solvent Cement)",
+            85: 'สกรูไดร์วอลล์ (Drywall Screw) 3/4"',
+            86: 'สกรูไดร์วอลล์ (Drywall Screw) 2"',
+        }
+        category, subcategory = "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป"
+        for item_id, item_name in definitions.items():
+            existing = db.items.find_one({"id": item_id}, {"_id": 1})
+            if existing:
+                # ID นี้มีอยู่แล้ว: ปรับเฉพาะชื่อ/หมวด ไม่เปลี่ยนยอดคงเหลือหรือสถานะ
+                db.items.update_one({"id": item_id}, {"$set": {
+                    "name": item_name, "category": category, "subcategory": subcategory
+                }})
+            else:
+                # รายการใหม่เริ่มต้นที่ 1 หน่วย; ผู้ดูแลสามารถปรับจำนวนจริงในหน้าคลังได้
+                db.items.insert_one({
+                    "id": item_id, "name": item_name,
+                    "category": category, "subcategory": subcategory,
+                    "quantity": 1, "orig_quantity": 1, "status": "ปกติ",
+                    "alert_zero": 0, "note": "-", "image": None,
+                })
+        db.counters.update_one({"_id": "items_id"}, {"$max": {"seq": 86}}, upsert=True)
+        db.settings.update_one({"key": "migration_inventory_items_v4"},
+                               {"$set": {"value": "done", "at": get_now_str()}}, upsert=True)
+        get_items_df.clear()
+        return "migrated"
+    except Exception:
+        return "error"
+
+migrate_inventory_items_v4()
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.role = None
@@ -3240,9 +3277,13 @@ def _render_defect_manage_actions(rec, ctx_key):
             st.error("กรุณาแนบรูปภาพหลังซ่อมอย่างน้อย 1 รูปก่อนยืนยัน")
         else:
             fixed_b64 = [compress_image_to_base64(f, max_size=(1000, 1000), quality=75) for f in repair_files[:3]]
-            _restock_defect(rec, note, "ซ่อมแล้ว", "DEFECT_REPAIRED",
-                            f"✅ ซ่อมแล้ว กลับมาใช้งานปกติ: {rec['item_name']} {rec['quantity']} ชิ้น (คืนเข้าคลัง)",
-                            "บันทึกว่าซ่อมแล้ว แนบรูปหลังซ่อม และคืนจำนวนเข้าคลังเรียบร้อย", fixed_b64)
+            repair_line_note = (note or "ไม่มีหมายเหตุการดำเนินการ")
+        _restock_defect(
+            rec, note, "ซ่อมแล้ว", "DEFECT_REPAIRED",
+            f"✅ ดำเนินการซ่อมอุปกรณ์: {rec['item_name']} จำนวน {rec['quantity']} ชิ้น\n"
+            f"📝 หมายเหตุการดำเนินการ: {repair_line_note}",
+            "บันทึกว่าซ่อมแล้ว แนบรูปหลังซ่อม และคืนจำนวนเข้าคลังเรียบร้อย", fixed_b64
+        )
     if c2.button("🆕 อนุมัติเบิกอุปกรณ์ใหม่ (เพิ่มจำนวน)", use_container_width=True, key=f"defect_new_{ctx_key}_{sel_id}"):
         _restock_defect(rec, note, "เบิกทดแทนแล้ว", "DEFECT_REPLACED",
                         f"🆕 อนุมัติเบิกอุปกรณ์ใหม่แล้ว กลับมาใช้งานปกติ: {rec['item_name']} {rec['quantity']} ชิ้น (เพิ่มเข้าระบบ)",
