@@ -2500,6 +2500,43 @@ def migrate_pool_hose_items_v2():
         return "error"
 
 migrate_pool_hose_items_v2()
+
+@st.cache_resource(show_spinner=False)
+def migrate_pool_hose_items_v3():
+    """อัปเดตชื่อหัวดูดตะกอน #82 เป็น EMAUX และยืนยันรายการ #83 HAYWARD โดยไม่ทับจำนวนเดิม"""
+    try:
+        if db.settings.find_one({"key": "migration_pool_hoses_v3"}):
+            return "already"
+        cat, sub = "อุปกรณ์สระว่ายน้ำ", "เคมีภัณฑ์"
+        # รายการ 82 มีอยู่แล้ว: เปลี่ยนเฉพาะชื่อและหมวด ไม่แก้จำนวน/สถานะ
+        item82 = db.items.find_one({"id": 82}, {"_id": 1})
+        if item82:
+            db.items.update_one({"id": 82}, {"$set": {
+                "name": 'หัวดูดตะกอน EMAUX 14"', "category": cat, "subcategory": sub
+            }})
+        else:
+            db.items.insert_one({"id": 82, "name": 'หัวดูดตะกอน EMAUX 14"', "category": cat,
+                                 "subcategory": sub, "quantity": 1, "orig_quantity": 1,
+                                 "status": "ปกติ", "alert_zero": 0, "note": "-", "image": None})
+        # รายการ 83: ถ้ามีอยู่แล้วให้ปรับชื่อ แต่คงจำนวนและสถานะเดิม
+        item83 = db.items.find_one({"id": 83}, {"_id": 1})
+        if item83:
+            db.items.update_one({"id": 83}, {"$set": {
+                "name": 'หัวดูดตะกอน HAYWARD 14"', "category": cat, "subcategory": sub
+            }})
+        else:
+            db.items.insert_one({"id": 83, "name": 'หัวดูดตะกอน HAYWARD 14"', "category": cat,
+                                 "subcategory": sub, "quantity": 1, "orig_quantity": 1,
+                                 "status": "ปกติ", "alert_zero": 0, "note": "-", "image": None})
+        db.counters.update_one({"_id": "items_id"}, {"$max": {"seq": 83}}, upsert=True)
+        db.settings.update_one({"key": "migration_pool_hoses_v3"},
+                               {"$set": {"value": "done", "at": get_now_str()}}, upsert=True)
+        get_items_df.clear()
+        return "migrated"
+    except Exception:
+        return "error"
+
+migrate_pool_hose_items_v3()
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.role = None
@@ -3021,42 +3058,81 @@ def apply_tool_report(rid, name, category, orig_q, cur_q, data, prev_status="ป
 LINE_IMAGE_KEEP_DAYS = 14
 
 def _line_image_base_url():
-    """URL สาธารณะ (HTTPS) ของโฟลเดอร์ static ของแอป เช่น https://xxx.streamlit.app/app/static (LINE ต้องดึงรูปจาก URL เท่านั้น)"""
+    """อ่าน URL แอปจาก Secrets; รองรับทั้ง URL โดเมนหลักและ URL ที่ลงท้าย /app/static"""
     try:
         return str(st.secrets.get("iot", {}).get("line_image_base_url", "") or "").strip().rstrip("/")
     except Exception:
         return ""
 
+def _build_line_static_url(base, filename):
+    """สร้าง URL ตามเส้นทาง static file serving ของ Streamlit Community Cloud"""
+    from urllib.parse import urlparse
+    parsed = urlparse(base)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError("line_image_base_url ต้องเป็น URL HTTPS ของแอป เช่น https://ชื่อแอป.streamlit.app")
+    path = parsed.path.rstrip("/")
+    if path.endswith("/app/static"):
+        prefix = path
+    elif path.endswith("/static"):
+        prefix = path
+    else:
+        # Streamlit static serving ใช้ route /app/static/<filename>
+        prefix = path + "/app/static"
+    return f"{parsed.scheme}://{parsed.netloc}{prefix}/line_images/{filename}"
+
 def publish_line_images(b64_list, prefix):
-    """เขียนรูป (base64 ที่บีบอัดแล้ว) ลงโฟลเดอร์ static แล้วคืน (รายการ URL, ข้อความผิดพลาดหรือว่าง)"""
+    """บันทึกรูปลง static/line_images และตรวจ URL สาธารณะก่อนนำไปส่ง LINE"""
     if not b64_list:
         return [], ""
+    if requests is None:
+        return [], "requests library not installed"
     base = _line_image_base_url()
     if not base:
-        return [], "ยังไม่ได้ตั้ง line_image_base_url ใน Secrets"
+        return [], "ยังไม่ได้ตั้ง [iot].line_image_base_url ใน Secrets"
     try:
-        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "line_images")
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+        folder = os.path.join(app_dir, "static", "line_images")
         os.makedirs(folder, exist_ok=True)
         now = time.time()
-        for fn in os.listdir(folder):  # ล้างไฟล์เก่า
+        for fn in os.listdir(folder):
             fp = os.path.join(folder, fn)
             if os.path.isfile(fp) and now - os.path.getmtime(fp) > LINE_IMAGE_KEEP_DAYS * 86400:
-                os.remove(fp)
+                try:
+                    os.remove(fp)
+                except OSError:
+                    pass
         urls = []
         for n, b64 in enumerate(b64_list, 1):
-            fn = f"{prefix}_{n}_{secrets.token_hex(8)}.jpg"  # ชื่อสุ่ม กันเดา URL
-            with open(os.path.join(folder, fn), "wb") as fh:
-                fh.write(b64_to_bytes(b64))
-            urls.append(f"{base}/line_images/{fn}")
-        # ตรวจว่า LINE จะดึงรูปได้จริง (เปิด static serving และแอปเป็นสาธารณะ)
-        r = requests.get(urls[0], timeout=6, stream=True)
-        ok = r.status_code == 200 and "image" in r.headers.get("Content-Type", "")
+            raw = b64_to_bytes(b64)
+            if not raw:
+                continue
+            fn = f"{prefix}_{n}_{secrets.token_hex(8)}.jpg"
+            fp = os.path.join(folder, fn)
+            with open(fp, "wb") as fh:
+                fh.write(raw)
+            urls.append(_build_line_static_url(base, fn))
+        if not urls:
+            return [], "ไม่มีข้อมูลรูปภาพที่สามารถแปลงได้"
+        # ทดสอบจาก URL จริง พร้อมรายงานสาเหตุที่ชัดเจนเพื่อแก้ Secrets ได้ตรงจุด
+        test_url = urls[0]
+        r = requests.get(test_url, timeout=12, allow_redirects=True,
+                         headers={"User-Agent": "KAVE-TOWN-SHIFT-ImageCheck/1.0"}, stream=True)
+        status = r.status_code
+        ctype = r.headers.get("Content-Type", "")
+        final_url = r.url
+        sample = ""
+        if status != 200 or "image/" not in ctype.lower():
+            try:
+                sample = (r.raw.read(180) or b"").decode("utf-8", errors="replace").replace("\n", " ")
+            except Exception:
+                pass
         r.close()
-        if not ok:
-            return [], f"เข้าถึง URL รูปไม่ได้ (HTTP {r.status_code}) ตรวจ enableStaticServing และการเปิดแอปเป็นสาธารณะ"
+        if status != 200 or "image/" not in ctype.lower():
+            return [], (f"ตรวจ URL รูปไม่ผ่าน: HTTP {status}, Content-Type={ctype}, URL={final_url}. "
+                         f"ตรวจว่า Secrets line_image_base_url เป็นโดเมนแอป HTTPS และมี [server] enableStaticServing=true. {sample}")
         return urls, ""
     except Exception as e:
-        return [], str(e)
+        return [], f"สร้าง/ตรวจ URL รูปไม่สำเร็จ: {type(e).__name__}: {e}"
 
 def store_defect_records(jobs, reporter, insp_id):
     """บันทึกรายการอุปกรณ์ชำรุด (รูป + รายละเอียด) ลงทะเบียน คืน (URL รูปสำหรับส่ง LINE, ข้อความผิดพลาดของการส่งรูป)"""
@@ -3087,7 +3163,7 @@ def send_inspection_alert(category, reporter, alert_lines, image_urls=None, imag
         cfg = get_iot_config()
         lines = list(alert_lines)
         if image_err:
-            lines.append("📷 รูปอุปกรณ์ชำรุดดูได้ในหัวข้อ 'อุปกรณ์ชำรุด' ของระบบ")
+            lines.append("📷 รูปภาพถูกเก็บไว้ในทะเบียนอุปกรณ์ชำรุดในระบบ (อาจไม่สามารถแนบเข้า LINE ได้)")
         head = title or f"📋 แจ้งผลตรวจ{category}"
         text = (f"{head}\nผู้ดำเนินการ: {reporter}\nเวลา: {get_now_str('%d/%m/%Y %H:%M')}\n" + "\n".join(lines))[:4800]
         messages = [{"type": "text", "text": text}]
@@ -3142,7 +3218,12 @@ def _restock_defect(rec, note, new_status, audit_action, line_text, done_text, r
     get_defective_list.clear()
     get_defective_photos.clear()
     refresh_items()
-    line_note = send_inspection_alert("", st.session_state.username, [line_text], title="🔧 อัปเดตสถานะอุปกรณ์ชำรุด")
+    # ส่งรูปหลังซ่อมเข้า LINE ด้วย (ใช้ URL สาธารณะของ Streamlit static serving)
+    repair_urls, repair_img_err = publish_line_images(resolved_photos or [], f"repair{sel_id}") if resolved_photos else ([], "")
+    line_note = send_inspection_alert(
+        "", st.session_state.username, [line_text], image_urls=repair_urls,
+        image_err=repair_img_err, title="🔧 อัปเดตสถานะอุปกรณ์ชำรุด"
+    )
     done(done_text + line_note)
 
 def _render_defect_manage_actions(rec, ctx_key):
@@ -5232,6 +5313,11 @@ elif st.session_state.role in TECH_ROLES:
     def _tech_borrow_section():
         render_borrow_return_system()
 
+    def _tech_defective_readonly_section():
+        st.markdown("### 🔧 ทะเบียนอุปกรณ์ชำรุด (ดูข้อมูลอย่างเดียว)")
+        st.caption("หน้านี้สำหรับตรวจสอบรายการและรูปภาพเท่านั้น การแก้ไข ซ่อม อนุมัติเบิก หรือเปลี่ยนสถานะทำได้โดย Admin เท่านั้น")
+        render_defective_registry(False, ctx_key="tech_readonly_defects")
+
     def _tech_withdraw_section():
         st.markdown("### 📦 คำขอเพิ่มสต็อก (อุปกรณ์ช่างทั่วไป & อุปกรณ์สระว่ายน้ำ)")
         tools_requisition_df = items_df[
@@ -5286,5 +5372,6 @@ elif st.session_state.role in TECH_ROLES:
         _render_tech_inspection_tab(tech_category_choice)
 
     render_sections([("📋 ตรวจสอบอุปกรณ์", _tech_inspect_section), ("📦 เบิกอุปกรณ์", _tech_withdraw_section),
-                     ("🔄 ระบบยืม-คืน อุปกรณ์", _tech_borrow_section)],
+                     ("🔄 ระบบยืม-คืน อุปกรณ์", _tech_borrow_section),
+                     ("🔧 รายการอุปกรณ์ชำรุด", _tech_defective_readonly_section)],
                     "tech_main_sel", _lite)
