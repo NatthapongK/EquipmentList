@@ -944,10 +944,6 @@ def get_inspection_photos(insp_id):
 def get_req_history(limit=300):
     return list(db.requisition_requests.find({"status": {"$ne": "รออนุมัติ"}}, {"_id": 0}).sort("id", -1).limit(limit))
 
-@st.cache_data(ttl=30, show_spinner=False)
-def get_my_reqs(username):
-    return list(db.requisition_requests.find({"tech_name": username}, {"_id": 0}).sort("id", -1).limit(200))
-
 def clear_tx_cache():
     get_active_borrows.clear()
     get_tx_history.clear()
@@ -956,7 +952,6 @@ def clear_tx_cache():
 def clear_req_cache():
     get_pending_reqs.clear()
     get_req_history.clear()
-    get_my_reqs.clear()
 
 def refresh_items(images=False):
     get_items_df.clear()
@@ -2797,6 +2792,20 @@ def render_sections(sections, key, lite):
             st.session_state[key] = lbl
             st.rerun()
     dict(sections)[cur]()
+
+def render_req_history_table():
+    """ตารางประวัติคำขอเบิกของที่ดำเนินการแล้ว (ใช้ร่วมกันทั้งหน้าแอดมินและหน้าช่าง)"""
+    req_history_list = get_req_history()
+    if req_history_list:
+        st.dataframe(pd.DataFrame([{
+            "รหัส": r["id"], "ผู้ขอ": get_display_name(r.get("tech_name")),
+            "ชื่ออุปกรณ์": item_name_map.get(r["item_id"], "Unknown"),
+            "จำนวนที่ขอ": r.get("quantity"), "หมายเหตุ": r.get("note"),
+            "วันที่ขอ": r.get("request_date"), "วันที่อนุมัติ": r.get("approval_date"),
+            "สถานะ": r.get("status")
+        } for r in req_history_list]), use_container_width=True, hide_index=True)
+    else:
+        st.info("ยังไม่มีประวัติการอนุมัติคำขอ")
 
 def render_borrow_return_system():
     st.subheader("🔄 ระบบยืม-คืน เครื่องมือและอุปกรณ์")
@@ -4712,17 +4721,7 @@ if st.session_state.role == ROLE_ADMIN:
                     st.info("ไม่มีคำขอเพิ่มอุปกรณ์ที่รอการอนุมัติในขณะนี้")
 
             with sub_req_history:
-                req_history_list = get_req_history()
-                if req_history_list:
-                    st.dataframe(pd.DataFrame([{
-                        "รหัส": r["id"], "ผู้ขอ": get_display_name(r.get("tech_name")),
-                        "ชื่ออุปกรณ์": item_name_map.get(r["item_id"], "Unknown"),
-                        "จำนวนที่ขอ": r.get("quantity"), "หมายเหตุ": r.get("note"),
-                        "วันที่ขอ": r.get("request_date"), "วันที่อนุมัติ": r.get("approval_date"),
-                        "สถานะ": r.get("status")
-                    } for r in req_history_list]), use_container_width=True, hide_index=True)
-                else:
-                    st.info("ยังไม่มีประวัติการอนุมัติคำขอ")
+                render_req_history_table()
 
         with admin_inv_tabs[4]:
             render_borrow_return_system()
@@ -5566,17 +5565,8 @@ elif st.session_state.role in TECH_ROLES:
             st.info("ไม่พบรายการอุปกรณ์ตามค้นหา")
 
         st.markdown("---")
-        st.markdown("#### 📜 ประวัติคำขอเบิกของของคุณ")
-        my_reqs_list = get_my_reqs(st.session_state.username)
-        if my_reqs_list:
-            st.dataframe(pd.DataFrame([{
-                "รหัส": r["id"], "ชื่ออุปกรณ์": item_name_map.get(r["item_id"], "Unknown"),
-                "จำนวนที่ขอ": r.get("quantity"), "หมายเหตุ": r.get("note"),
-                "วันที่ขอ": r.get("request_date"), "วันที่อนุมัติ": r.get("approval_date"),
-                "สถานะ": r.get("status")
-            } for r in my_reqs_list]), use_container_width=True, hide_index=True)
-        else:
-            st.info("ยังไม่มีประวัติการส่งคำขอเบิกของ")
+        st.markdown("#### 📜 ประวัติคำขอเบิกของช่าง")
+        render_req_history_table()  # ตารางเดียวกับ "ประวัติการอนุมัติคำขอ" ของแอดมิน
 
     def _tech_inspect_section():
         tech_category_choice = st.radio("เลือกหมวดหมู่การทำงาน", ["🔧 หมวดอุปกรณ์ช่าง", "🏊 หมวดอุปกรณ์สระว่ายน้ำ"], horizontal=True)
