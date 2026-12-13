@@ -3117,7 +3117,53 @@ def _build_line_static_url(base, filename):
         prefix = path + "/app/static"
     return f"{parsed.scheme}://{parsed.netloc}{prefix}/line_images/{filename}"
 
+def _cloudinary_cfg():
+    try:
+        c = st.secrets.get("iot", {})
+        return str(c.get("cloudinary_cloud_name", "") or "").strip(), str(c.get("cloudinary_upload_preset", "") or "").strip()
+    except Exception:
+        return "", ""
+
+def upload_images_cloudinary(b64_list, prefix):
+    """อัปโหลดรูปไป Cloudinary (unsigned preset) แล้วคืน (รายการ URL HTTPS, ข้อความผิดพลาดหรือว่าง)"""
+    cloud, preset = _cloudinary_cfg()
+    if not cloud or not preset:
+        return [], "ยังไม่ได้ตั้ง cloudinary_cloud_name / cloudinary_upload_preset ใน Secrets [iot]"
+    urls = []
+    try:
+        for n, b64 in enumerate(b64_list, 1):
+            r = requests.post(f"https://api.cloudinary.com/v1_1/{cloud}/image/upload",
+                              data={"file": f"data:image/jpeg;base64,{b64}", "upload_preset": preset,
+                                    "folder": "kave_defects", "public_id": f"{prefix}_{n}_{secrets.token_hex(6)}"}, timeout=25)
+            if r.status_code != 200:
+                return [], f"Cloudinary HTTP {r.status_code}: {r.text[:160]}"
+            u = str(r.json().get("secure_url", ""))
+            if not u.startswith("https://"):
+                return [], "Cloudinary ไม่ส่ง secure_url กลับมา"
+            urls.append(u)
+        return urls, ""
+    except Exception as e:
+        return [], f"Cloudinary: {type(e).__name__}: {e}"
+
 def publish_line_images(b64_list, prefix):
+    """เตรียมรูปให้มี URL สาธารณะสำหรับ LINE: ใช้ Cloudinary ก่อนถ้าตั้งค่าไว้ ไม่สำเร็จค่อยลอง static serving"""
+    if not b64_list:
+        return [], ""
+    errs = []
+    cloud, preset = _cloudinary_cfg()
+    if cloud and preset:
+        urls, err = upload_images_cloudinary(b64_list, prefix)
+        if urls:
+            return urls, ""
+        errs.append(err)
+    urls, err = _publish_line_images_static(b64_list, prefix)
+    if urls:
+        return urls, ""
+    if err:
+        errs.append(err)
+    return [], " | ".join(errs)
+
+def _publish_line_images_static(b64_list, prefix):
     """บันทึกรูปลง static/line_images และตรวจ URL สาธารณะก่อนนำไปส่ง LINE"""
     if not b64_list:
         return [], ""
@@ -3126,6 +3172,13 @@ def publish_line_images(b64_list, prefix):
     base = _line_image_base_url()
     if not base:
         return [], "ยังไม่ได้ตั้ง [iot].line_image_base_url ใน Secrets"
+    try:
+        static_on = bool(st.get_option("server.enableStaticServing"))
+    except Exception:
+        static_on = None
+    if static_on is False:
+        return [], ("server.enableStaticServing ยังปิดอยู่ในเซิร์ฟเวอร์ที่รันอยู่ — ต้องตั้ง enableStaticServing = true ในไฟล์ "
+                    ".streamlit/config.toml ของ repo (ตั้งในช่อง Secrets ไม่มีผล) แล้วกด Reboot app")
     try:
         app_dir = os.path.dirname(os.path.abspath(__file__))
         folder = os.path.join(app_dir, "static", "line_images")
@@ -3157,19 +3210,109 @@ def publish_line_images(b64_list, prefix):
         status = r.status_code
         ctype = r.headers.get("Content-Type", "")
         final_url = r.url
-        sample = ""
-        if status != 200 or "image/" not in ctype.lower():
-            try:
-                sample = (r.raw.read(180) or b"").decode("utf-8", errors="replace").replace("\n", " ")
-            except Exception:
-                pass
         r.close()
+        if status == 200 and "text/html" in ctype.lower():
+            return [], ("เส้นทาง /app/static ไม่ได้ส่งไฟล์รูป (ได้หน้าเว็บของแอปกลับมาแทน) แปลว่า static serving ยังไม่ทำงานบนเซิร์ฟเวอร์นี้ "
+                        "ตรวจ .streamlit/config.toml (enableStaticServing = true) แล้ว Reboot หรือใช้ Cloudinary แทน")
         if status != 200 or "image/" not in ctype.lower():
-            return [], (f"ตรวจ URL รูปไม่ผ่าน: HTTP {status}, Content-Type={ctype}, URL={final_url}. "
-                         f"ตรวจว่า Secrets line_image_base_url เป็นโดเมนแอป HTTPS และมี [server] enableStaticServing=true. {sample}")
+            return [], f"ตรวจ URL รูปไม่ผ่าน: HTTP {status}, Content-Type={ctype}, URL={final_url}"
         return urls, ""
     except Exception as e:
         return [], f"สร้าง/ตรวจ URL รูปไม่สำเร็จ: {type(e).__name__}: {e}"
+
+def render_line_image_diagnostics():
+    """ตรวจทีละขั้นว่าทำไมรูปส่งเข้า LINE ไม่ได้ (Secrets, static serving, การเขียนไฟล์, URL สาธารณะ) + ส่งรูปทดสอบ"""
+    st.markdown("#### 📷 ทดสอบการส่งรูปเข้า LINE (static serving)")
+    st.caption("สร้างรูปทดสอบ แล้วตรวจ URL ที่ LINE จะดึงรูปทีละขั้น พร้อมบอกวิธีแก้ตามผลที่พบ")
+    if st.button("🧪 เริ่มตรวจสอบ", key="line_img_diag_run"):
+        steps, test_url, test_path = [], "", ""
+        base = _line_image_base_url()
+        steps.append((bool(base), "Secrets [iot].line_image_base_url", base or "ยังไม่ได้ตั้ง"))
+        try:
+            static_on = bool(st.get_option("server.enableStaticServing"))
+        except Exception:
+            static_on = None
+        steps.append((static_on is True, "server.enableStaticServing (ค่าที่เซิร์ฟเวอร์ใช้อยู่จริง)", str(static_on)))
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "line_images")
+        hint = ""
+        try:
+            os.makedirs(folder, exist_ok=True)
+            buf = io.BytesIO()
+            Image.new("RGB", (240, 160), (34, 139, 230)).save(buf, format="JPEG", quality=80)
+            test_path = os.path.join(folder, f"diag_{secrets.token_hex(6)}.jpg")
+            with open(test_path, "wb") as fh:
+                fh.write(buf.getvalue())
+            steps.append((True, "เขียนไฟล์ลงโฟลเดอร์ static ได้", folder))
+        except Exception as e:
+            steps.append((False, "เขียนไฟล์ลงโฟลเดอร์ static ได้", f"{type(e).__name__}: {e}"))
+        status, ctype = None, ""
+        if base and test_path:
+            try:
+                test_url = _build_line_static_url(base, os.path.basename(test_path))
+                r = requests.get(test_url, timeout=12, allow_redirects=True, headers={"User-Agent": "KAVE-ImageCheck/1.0"}, stream=True)
+                status, ctype = r.status_code, r.headers.get("Content-Type", "")
+                sample = ""
+                if status != 200 or "image/" not in ctype.lower():
+                    try:
+                        sample = (r.raw.read(120) or b"").decode("utf-8", errors="replace").replace("\n", " ")
+                    except Exception:
+                        pass
+                final_url = r.url
+                r.close()
+                steps.append((status == 200 and "image/" in ctype.lower(), "เปิด URL รูปทดสอบได้",
+                              f"HTTP {status} · {ctype or '-'} · {test_url}" + (f" · ถูกเปลี่ยนเส้นทางไป {final_url}" if final_url != test_url else "")
+                              + (f" · เนื้อหา: {sample}" if sample else "")))
+            except Exception as e:
+                steps.append((False, "เปิด URL รูปทดสอบได้", f"{type(e).__name__}: {e}"))
+        if static_on is False:
+            hint = "ใส่ `[server]` `enableStaticServing = true` ในไฟล์ `.streamlit/config.toml` ใน repo (ไม่ใช่ช่อง Secrets) แล้วกด Reboot app"
+        elif status == 404:
+            hint = ("เซิร์ฟเวอร์ตอบ 404: เพิ่มไฟล์ว่าง `static/line_images/.gitkeep` ใน repo (ให้โฟลเดอร์ static มีตั้งแต่ตอนแอปเริ่ม) "
+                    "แล้ว Reboot app และตรวจว่า base URL เป็นโดเมนของแอปนี้")
+        elif status is not None and status != 200:
+            hint = "แอปอาจเป็นแบบส่วนตัวหรือมีหน้าล็อกอินคั่น ต้องตั้งแอปเป็น Public ให้ LINE ดึงรูปได้"
+        elif status == 200 and "image/" not in ctype.lower():
+            hint = "ได้หน้าเว็บแทนรูป: ตรวจว่า base URL ถูกโดเมน และแอปเป็น Public"
+        url_ok = status == 200 and "image/" in ctype.lower()
+        cloud_name, cloud_preset = _cloudinary_cfg()
+        cloud_url = ""
+        if cloud_name and cloud_preset:
+            tiny = io.BytesIO()
+            Image.new("RGB", (240, 160), (34, 139, 230)).save(tiny, format="JPEG", quality=80)
+            cu, cerr = upload_images_cloudinary([base64.b64encode(tiny.getvalue()).decode()], "diag")
+            if cu:
+                cloud_url = cu[0]
+                steps.append((True, "อัปโหลดไป Cloudinary ได้", cloud_url))
+            else:
+                steps.append((False, "อัปโหลดไป Cloudinary ได้", cerr))
+        else:
+            steps.append((None, "Cloudinary (ทางเลือกสำรอง)", "ยังไม่ได้ตั้งค่า (ไม่บังคับ)"))
+        if cloud_url:
+            hint = ""  # มี Cloudinary ใช้ได้ ไม่ต้องพึ่ง static serving
+        st.session_state["line_img_diag"] = {"steps": steps, "url": (cloud_url or (test_url if url_ok else "")), "hint": hint}
+        if test_path and not url_ok:
+            try:
+                os.remove(test_path)  # ไม่ผ่านจึงลบไฟล์ทดสอบ (ถ้าผ่านเก็บไว้ให้ส่งรูปทดสอบเข้า LINE)
+            except OSError:
+                pass
+    res = st.session_state.get("line_img_diag")
+    if res:
+        for ok, title, detail in res["steps"]:
+            st.write(f"{'⚪' if ok is None else ('✅' if ok else '❌')} **{title}** — {detail}")
+        if res["hint"]:
+            st.warning("💡 วิธีแก้: " + res["hint"])
+        if res.get("url"):
+            st.success("มีช่องทางส่งรูปที่ใช้ได้ (กดปุ่มด้านล่างเพื่อลองส่งรูปทดสอบเข้ากลุ่มจริง)")
+            if res.get("url") and st.button("📣 ส่งรูปทดสอบเข้า LINE กลุ่ม", key="line_img_diag_send"):
+                cfg_t = get_iot_config()
+                ok_t, info_t = send_line_message_obj(
+                    [{"type": "text", "text": "🧪 ทดสอบส่งรูปจากระบบ KAVE TOWN SHIFT"},
+                     {"type": "image", "originalContentUrl": res["url"], "previewImageUrl": res["url"]}],
+                    cfg_t["line_token"], cfg_t["line_group_id"])
+                if ok_t:
+                    st.success("ส่งรูปทดสอบเข้ากลุ่มแล้ว ตรวจดูในไลน์ว่ารูปขึ้นหรือไม่")
+                else:
+                    st.error(f"LINE ปฏิเสธการส่ง: {info_t}")
 
 def store_defect_records(jobs, reporter, insp_id):
     """บันทึกรายการอุปกรณ์ชำรุด (รูป + รายละเอียด) ลงทะเบียน คืน (URL รูปสำหรับส่ง LINE, ข้อความผิดพลาดของการส่งรูป)"""
@@ -5171,6 +5314,10 @@ if st.session_state.role == ROLE_ADMIN:
             if st.button("🔄 เชื่อมต่อ MQTT ใหม่", type="primary"):
                 iot_mgr.connect()
                 done("สั่งเชื่อมต่อ MQTT ใหม่แล้ว")
+
+        with set_tab3:
+            st.markdown("---")
+            render_line_image_diagnostics()
 
         with set_tab4:
             st.markdown("#### 🖥️ มอนิเตอร์ข้อความ MQTT แบบสด (Live MQTT Broker Feed)")
