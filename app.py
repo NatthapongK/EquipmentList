@@ -5565,6 +5565,18 @@ elif st.session_state.role in TECH_ROLES:
             st.info("ไม่พบรายการอุปกรณ์ตามค้นหา")
 
         st.markdown("---")
+        st.markdown("#### ⏳ คำขอที่รออนุมัติ")
+        pending_list = get_pending_reqs()  # แคช 15 วินาที และล้างทันทีเมื่อมีการส่ง/อนุมัติคำขอ
+        if pending_list:
+            st.dataframe(pd.DataFrame([{
+                "รหัส": r["id"], "ผู้ขอ": get_display_name(r.get("tech_name")),
+                "ชื่ออุปกรณ์": item_name_map.get(r["item_id"], "Unknown"),
+                "จำนวนที่ขอ": r.get("quantity"), "หมายเหตุ": r.get("note"),
+                "วันที่ขอ": r.get("request_date"), "สถานะ": r.get("status")
+            } for r in pending_list]), use_container_width=True, hide_index=True)
+        else:
+            st.info("ไม่มีคำขอที่รออนุมัติในขณะนี้")
+
         st.markdown("#### 📜 ประวัติคำขอเบิกของช่าง")
         render_req_history_table()  # ตารางเดียวกับ "ประวัติการอนุมัติคำขอ" ของแอดมิน
 
