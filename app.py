@@ -2929,11 +2929,15 @@ def render_borrow_return_system():
         if not tx_history.empty:
             tx_col1, tx_col2, tx_col3 = st.columns([2, 2, 1])
             tx_search = tx_col1.text_input("ค้นหาชื่อผู้ยืม/อุปกรณ์/ผู้บันทึก", key="borrow_history_search")
-            tx_dates = tx_col2.date_input(
-                "ช่วงวันที่ยืม",
-                value=(get_now_th().date() - timedelta(days=30), get_now_th().date()),
-                key="borrow_history_dates",
-            )
+            # ค่าเริ่มต้นแสดงประวัติทั้งหมด ผู้ใช้ติ๊กเลือกเพื่อกรองตามช่วงวันที่ยืมภายหลังได้
+            use_date_filter = tx_col2.checkbox("กรองตามช่วงวันที่ยืม", value=False, key="borrow_history_use_dates")
+            tx_dates = ()
+            if use_date_filter:
+                tx_dates = tx_col2.date_input(
+                    "ช่วงวันที่ยืม",
+                    value=(get_now_th().date() - timedelta(days=30), get_now_th().date()),
+                    key="borrow_history_dates",
+                )
             tx_status = tx_col3.selectbox("สถานะ", ["ทั้งหมด", "กำลังยืม", "คืนแล้ว"], key="borrow_history_status")
 
             filtered_txs = tx_history.copy()
