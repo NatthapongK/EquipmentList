@@ -1,0 +1,33 @@
+name: Shift alert check
+
+# ตัวสำรองของเธรดแจ้งเตือนในแอป: รันได้แม้แอป Streamlit หลับ
+# GitHub อาจเลื่อนเวลารันตามตารางไปหลายนาทีในช่วงคนใช้เยอะ จึงตรวจทุก 10 นาที (ขีดจำกัดย้อนส่งคือ 3 ชม.)
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shift-alert
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install "pymongo>=4.6,<5" "requests>=2.31,<3"
+      - name: Run shift checks
+        run: python shift_alert_job.py
+        env:
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          LINE_TOKEN: ${{ secrets.LINE_TOKEN }}
+          LINE_GROUP_ID: ${{ secrets.LINE_GROUP_ID }}
