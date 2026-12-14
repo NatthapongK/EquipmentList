@@ -1,0 +1,10 @@
+# ไฟล์เก็บรหัสจริง ห้ามขึ้น GitHub
+.streamlit/secrets.toml
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
