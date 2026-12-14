@@ -29,12 +29,6 @@ except ImportError:
     mqtt = None
 
 try:
-    from streamlit_local_storage import LocalStorage
-except ImportError:
-    LocalStorage = None
-
-
-try:
     import extra_streamlit_components as stx
 except ImportError:
     stx = None
@@ -1655,6 +1649,8 @@ def render_alarm_dashboard(kind, df):
 
 
 def keyed_container(key, **kwargs):
+    if kwargs.get("height", 0) is None:
+        kwargs.pop("height")  # height=None = สูงตามเนื้อหา (Streamlit รุ่นใหม่ไม่รับค่า None)
     try:
         return st.container(key=key, **kwargs)
     except TypeError:
@@ -2292,6 +2288,36 @@ section[data-testid="stSidebar"] {
 """, unsafe_allow_html=True)
 
 # =====================================================================
+#  MOBILE DETECTION (ใช้ User-Agent ที่เบราว์เซอร์ส่งมา)
+# =====================================================================
+def get_user_agent():
+    try:
+        return str(st.context.headers.get("User-Agent", "") or "")
+    except Exception:
+        return ""
+
+_UA = get_user_agent()
+IS_MOBILE = bool(re.search(r"Android|iPhone|iPad|iPod|Mobile|Line/|FBAN|FBAV", _UA, re.I))
+IS_LINE_INAPP = " Line/" in _UA
+
+LITE_CSS = """<style>
+.stApp::before, .stApp::after { display: none !important; animation: none !important; }
+*, *::before, *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+.stApp { background-attachment: scroll !important; }
+.glass-kpi, .app-hero, .iot-card, .req-banner, [data-testid="stExpander"], [data-testid="stForm"],
+.stTabs [data-baseweb="tab-list"] { background: rgba(14, 30, 52, 0.95) !important; box-shadow: none !important; }
+.stApp button { box-shadow: none !important; }
+.glass-kpi:hover { transform: none !important; }
+""" + ("""
+*, *::before, *::after { animation: none !important; transition: none !important; }
+.cnt { --num: var(--n); }
+""" if IS_MOBILE else """""") + "</style>"
+
+# มือถือ: ปิดเอฟเฟกต์เบลอ/แอนิเมชันตั้งแต่หน้าล็อกอิน (มือถือสเปกต่ำค้างตั้งแต่ก่อนเข้าระบบ)
+if IS_MOBILE:
+    st.markdown(LITE_CSS, unsafe_allow_html=True)
+
+# =====================================================================
 #  LOGIN STATE & SESSION RESTORATION
 # =====================================================================
 # --- Password hashing for technician accounts (stdlib PBKDF2-HMAC-SHA256) ---
@@ -2512,7 +2538,9 @@ if "uploader_version" not in st.session_state:
     st.session_state.uploader_version = 0
 
 LS_KEY = "inv_token"
-local_store = LocalStorage() if LocalStorage is not None else None
+# หมายเหตุ: เลิกใช้ streamlit_local_storage แล้ว เพราะตอนเปิดหน้าครั้งแรกมันวนรอค่าจากเบราว์เซอร์
+# แบบไม่มีกำหนด (while ... time.sleep) ถ้าเบราว์เซอร์มือถือบางเครื่อง/แอป LINE ตอบไม่ได้ หน้าเว็บจะค้างตลอด
+# ตอนนี้จำการล็อกอินด้วยคุกกี้ + ?token= ใน URL แทน
 cookie_manager = None
 saved_cookie_token = None
 if stx is not None:
@@ -2521,15 +2549,9 @@ if stx is not None:
         saved_cookie_token = cookie_manager.get(cookie=LS_KEY)
     except Exception:
         cookie_manager = None
-saved_token = None
-if local_store is not None:
-    try:
-        saved_token = local_store.getItem(LS_KEY)
-    except Exception:
-        saved_token = None
 
 if not st.session_state.logged_in:
-    cand_token = st.query_params.get("token") or saved_cookie_token or saved_token
+    cand_token = st.query_params.get("token") or saved_cookie_token
     if cand_token:
         sess = db.sessions.find_one({"token": cand_token})
         if sess and sess.get("role") and sess.get("role") not in ["None", "null", ""]:
@@ -2547,21 +2569,15 @@ if not st.session_state.logged_in:
                     pass
         else:
             st.query_params.clear()
-            if saved_token and local_store is not None:
+            if saved_cookie_token and cookie_manager is not None:
                 try:
-                    local_store.deleteItem(LS_KEY, key="ls_del_token")
+                    cookie_manager.delete(cookie=LS_KEY, key="del_stale_token")  # ลบคุกกี้ที่หมดอายุแล้ว
                 except Exception:
                     pass
 
 _flash = st.session_state.pop("_flash", None)
 if _flash:
     st.toast(_flash[0], icon=_flash[1])
-
-if st.session_state.get("token") and saved_token != st.session_state.token and local_store is not None:
-    try:
-        local_store.setItem(LS_KEY, st.session_state.token, key="ls_set_token")
-    except Exception:
-        pass
 
 # =====================================================================
 #  LOGIN SCREEN (IF NOT LOGGED IN)
@@ -2583,13 +2599,17 @@ if not st.session_state.logged_in or not st.session_state.role or st.session_sta
             _admin_cfg_ok = False
         if not _admin_cfg_ok:
             st.warning("ยังไม่ได้ตั้งค่า [admin] username/password ใน Secrets ล็อกอินแอดมินจึงใช้งานไม่ได้ (ช่างล็อกอินได้ตามปกติ)")
+        if IS_LINE_INAPP:
+            st.info("📱 เปิดจากในแอป LINE อยู่ ถ้าหน้าเว็บค้างหรือล็อกอินแล้วหลุด ให้กดเมนู ⋮ แล้วเลือก "
+                    "'เปิดในเบราว์เซอร์อื่น' (Chrome / Safari)")
         with st.form("login_form"):
-            username = st.text_input("ชื่อผู้ใช้งาน (Username)")
-            password = st.text_input("รหัสผ่าน (Password)", type="password")
+            username = st.text_input("ชื่อผู้ใช้งาน (Username)", autocomplete="username")
+            password = st.text_input("รหัสผ่าน (Password)", type="password", autocomplete="current-password")
             submitted = st.form_submit_button("เข้าสู่ระบบ", type="primary", use_container_width=True)
 
         tech_df = get_tech_users_df()
         if submitted:
+            username = (username or "").strip()
             role_val, user_val = "", ""
             try:
                 admin_user = str(st.secrets["admin"]["username"])
@@ -2601,6 +2621,12 @@ if not st.session_state.logged_in or not st.session_state.role or st.session_sta
                 role_val, user_val = ROLE_ADMIN, admin_user
             else:
                 matched_tech = tech_df[tech_df['username'] == username] if not tech_df.empty else pd.DataFrame()
+                if matched_tech.empty and not tech_df.empty:
+                    # มือถือมักพิมพ์ตัวแรกเป็นตัวใหญ่หรือมีเว้นวรรคติดมา: ยอมรับถ้าตรงกับบัญชีเดียวแบบไม่สนตัวพิมพ์
+                    _ci = tech_df[tech_df['username'].astype(str).str.strip().str.lower() == username.lower()]
+                    if len(_ci) == 1:
+                        matched_tech = _ci
+                        username = str(_ci.iloc[0]['username'])
                 if not matched_tech.empty:
                     saved_password = matched_tech.iloc[0].get('password', '')
                     password_ok, needs_upgrade = verify_user_password(password, saved_password)
@@ -2627,11 +2653,6 @@ if not st.session_state.logged_in or not st.session_state.role or st.session_sta
                 if cookie_manager is not None:
                     try:
                         cookie_manager.set(cookie=LS_KEY, val=token, expires_at=datetime.now() + timedelta(days=3650))
-                    except Exception:
-                        pass
-                if local_store is not None:
-                    try:
-                        local_store.setItem(LS_KEY, token, key="ls_set_token")
                     except Exception:
                         pass
                 st.success("เข้าสู่ระบบสำเร็จ!")
@@ -3541,6 +3562,16 @@ def render_defective_registry(can_manage, ctx_key="default"):
         rec = next(r for r in shown if r["id"] == sel_id)
         _render_defect_card(rec, can_manage, f"{ctx_key}_tbl")
 
+def render_item_photo_on_demand(rid, name, ctx):
+    """แสดงรูปอุปกรณ์เฉพาะเมื่อช่างติ๊กดู (ไม่ส่งรูปทุกรายการไปที่มือถือทุกครั้ง)"""
+    if int(rid) not in get_image_store():
+        st.caption("*(ไม่มีรูปภาพประกอบ)*")
+        return
+    if st.checkbox("📷 ดูรูปภาพอุปกรณ์", key=f"show_img_{ctx}_{rid}"):
+        img_bytes = get_item_thumb(rid)
+        if img_bytes:
+            st.image(img_bytes, caption=name, use_container_width=True)
+
 def render_tool_inspection_list(tools_all_df):
     tech_search = st.text_input("🔍 ค้นหาอุปกรณ์ช่าง...", key="tech_search_box")
     tools_df = tools_all_df
@@ -3549,7 +3580,7 @@ def render_tool_inspection_list(tools_all_df):
 
     st.caption("💡 คลิกที่ชื่ออุปกรณ์เพื่อตรวจสอบสถานะ · อุปกรณ์ช่างทั่วไปสามารถปรับแก้จำนวนคงเหลือจริงได้ทันที")
 
-    with keyed_container("tech_check_list", height=520):
+    with keyed_container("tech_check_list", height=None if IS_MOBILE else 520):
         for _, row in tools_df.iterrows():
             rid = int(row['id'])
             current_status = str(row['status'])
@@ -3564,12 +3595,7 @@ def render_tool_inspection_list(tools_all_df):
                 else:
                     render_item_status_inputs(rid, row, current_status, borrow_qty)
 
-                img_bytes = get_item_thumb(rid)
-                if img_bytes:
-                    with st.popover("📷 ดูรูปภาพอุปกรณ์"):
-                        st.image(img_bytes, caption=row['name'], use_container_width=True)
-                else:
-                    st.caption("*(ไม่มีรูปภาพประกอบ)*")
+                render_item_photo_on_demand(rid, row['name'], "tech")
 
 def render_pool_list(pool_all_df):
     tech_pool_search = st.text_input("🔍 ค้นหาอุปกรณ์สระว่ายน้ำ...", key="tech_pool_search_box")
@@ -3579,7 +3605,7 @@ def render_pool_list(pool_all_df):
 
     st.caption("💡 เคมีภัณฑ์: ปรับจำนวนคงเหลือ · ตาข่าย แปรง ด้ามจับ สายและหัวดูดตะกอน: เลือกสถานะแบบเครื่องมือช่าง")
 
-    with keyed_container("pool_check_list", height=520):
+    with keyed_container("pool_check_list", height=None if IS_MOBILE else 520):
         for _, row in pool_df.iterrows():
             rid = int(row['id'])
             if is_pool_tool_item(row['name']):
@@ -3588,21 +3614,11 @@ def render_pool_list(pool_all_df):
                 badge_color, status_text = item_status_badge(current_status, borrow_qty, ", ".join(borrower_details_map.get(rid, [])))
                 with st.expander(f"{badge_color} 🏊 {row['name']} (คงเหลือ: {row['quantity']})  {status_text}"):
                     render_item_status_inputs(rid, row, current_status, borrow_qty)
-                    img_bytes = get_item_thumb(rid)
-                    if img_bytes:
-                        with st.popover("📷 ดูรูปภาพอุปกรณ์"):
-                            st.image(img_bytes, caption=row['name'], use_container_width=True)
-                    else:
-                        st.caption("*(ไม่มีรูปภาพประกอบ)*")
+                    render_item_photo_on_demand(rid, row['name'], "pool")
             else:
                 with st.expander(f"🏊 {row['name']} (ปัจจุบัน: {row['quantity']} ชิ้น)"):
                     st.number_input("ปรับจำนวนคงเหลือจริง *", min_value=0, value=int(row['quantity']), step=1, key=f"pool_q_{rid}")
-                    img_bytes = get_item_thumb(rid)
-                    if img_bytes:
-                        with st.popover("📷 ดูรูปภาพอุปกรณ์"):
-                            st.image(img_bytes, caption=row['name'], use_container_width=True)
-                    else:
-                        st.caption("*(ไม่มีรูปภาพประกอบ)*")
+                    render_item_photo_on_demand(rid, row['name'], "pool")
 
 def clear_inspection_widget_state():
     prefixes = ("issue_type_", "issue_detail_", "issue_qty_", "pool_q_", "status_sel_", "gen_q_", "defect_detail_", "defect_photos_")
@@ -3831,7 +3847,9 @@ def _render_tech_inspection_tab(tech_category_choice):
                 cols_pool_prev = st.columns(min(num_pool_photos, 4))
                 for p_idx, p_file in enumerate(pool_photo_files):
                     with cols_pool_prev[p_idx % 4]:
-                        st.image(p_file, caption=f"รูปที่ {p_idx + 1}", use_container_width=True)
+                        _thumb = get_photo_thumb(p_file)
+                        if _thumb:
+                            st.image(_thumb, caption=f"รูปที่ {p_idx + 1}", use_container_width=True)
 
             if st.button("💾 บันทึกจำนวนอุปกรณ์สระว่ายน้ำ", type="primary", use_container_width=True):
                 row_map = pool_all_df.set_index('id')
@@ -3977,11 +3995,6 @@ if st.session_state.role == ROLE_ADMIN:
                 if cookie_manager is not None:
                     try:
                         cookie_manager.delete(cookie=LS_KEY)
-                    except Exception:
-                        pass
-                if local_store is not None:
-                    try:
-                        local_store.deleteItem(LS_KEY, key="ls_del_token")
                     except Exception:
                         pass
                 st.session_state.logged_in = False
@@ -5384,15 +5397,8 @@ elif st.session_state.role in TECH_ROLES:
     _lite = st.toggle("⚡ โหมดประหยัดพลังงาน (แนะนำสำหรับมือถือ/เครื่องไม่แรง)", value=True, key="tech_lite_mode",
                       help="เปิด: ปิดเอฟเฟกต์กระจกเบลอ/แอนิเมชั่นพื้นหลัง และแสดงเฉพาะหน้าที่เลือก (ปุ่มเมนูเหลือเฉพาะหน้าอื่น) "
                            "ปิด: กลับเป็นหน้าตาเดิม (กระจกเต็มรูปแบบ และแท็บครบทุกหน้า)")
-    if _lite:
-        st.markdown("""<style>
-        .stApp::before, .stApp::after { display: none !important; animation: none !important; }
-        *, *::before, *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
-        .glass-kpi, .app-hero, .iot-card, .req-banner, [data-testid="stExpander"], [data-testid="stForm"],
-        .stTabs [data-baseweb="tab-list"] { background: rgba(14, 30, 52, 0.95) !important; box-shadow: none !important; }
-        .stApp button { box-shadow: none !important; }
-        .glass-kpi:hover { transform: none !important; }
-        </style>""", unsafe_allow_html=True)
+    if _lite and not IS_MOBILE:  # มือถือใส่ LITE_CSS ไว้แล้วตั้งแต่ต้นหน้า
+        st.markdown(LITE_CSS, unsafe_allow_html=True)
 
     if st.session_state.role == ROLE_TECH_SP:
         col_banner, col_btn_back = st.columns([3, 1])
