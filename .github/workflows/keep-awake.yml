@@ -1,0 +1,48 @@
+# .github/workflows/keep-awake.yml
+# ปลุกแอป Streamlit ไม่ให้หลับ: เปิดหน้าเว็บด้วยเบราว์เซอร์จริง (Playwright) ทุก 6 ชั่วโมง
+name: Keep Streamlit awake
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"     # ทุก 6 ชม. (เวลา UTC) นาทีที่ 17 เลี่ยงช่วงคิวแน่นต้นชั่วโมง
+  workflow_dispatch:            # กดรันเองได้จากหน้า Actions
+
+permissions:
+  contents: read
+
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: ติดตั้ง Playwright
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: เปิดแอปและกดปุ่มปลุกถ้าแอปหลับ
+        env:
+          APP_URL: https://equipmentlist627.streamlit.app/
+        run: |
+          python - <<'PY'
+          import os
+          from playwright.sync_api import sync_playwright
+
+          url = os.environ["APP_URL"]
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto(url, wait_until="domcontentloaded", timeout=90_000)
+              page.wait_for_timeout(8_000)
+              # ถ้าแอปหลับ Streamlit จะมีปุ่ม "Yes, get this app back up!"
+              btn = page.get_by_role("button", name="Yes, get this app back up!")
+              if btn.count() > 0:
+                  print("แอปหลับอยู่ กำลังปลุก...")
+                  btn.first.click()
+                  page.wait_for_timeout(60_000)   # รอให้แอปบูตขึ้นมา
+              else:
+                  print("แอปตื่นอยู่แล้ว")
+              page.wait_for_timeout(15_000)       # อยู่ในหน้าแอปสักพักให้นับเป็นการใช้งาน
+              print("ชื่อหน้า:", page.title())
+              browser.close()
+          PY
