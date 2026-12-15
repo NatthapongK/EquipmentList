@@ -4,7 +4,7 @@ name: Shift alert check
 # GitHub อาจเลื่อนเวลารันตามตารางไปหลายนาทีในช่วงคนใช้เยอะ จึงตรวจทุก 10 นาที (ขีดจำกัดย้อนส่งคือ 3 ชม.)
 on:
   schedule:
-    - cron: "7 , 17 , 27 , 37 , 47 , 57 * * * *"
+    - cron: "7-59/10 * * * *"
   workflow_dispatch:
 
 permissions:
