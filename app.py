@@ -3376,6 +3376,33 @@ def send_inspection_alert(category, reporter, alert_lines, image_urls=None, imag
     except Exception as e:
         return f" (แต่ส่งแจ้ง LINE ไม่สำเร็จ: {e})"
 
+def notify_new_item_line(item_id, name, category, subcategory, quantity, status, note, image_b64, alert_zero=False):
+    """แจ้ง LINE กลุ่มเมื่อ admin เพิ่มอุปกรณ์ใหม่ (รายละเอียด + รูปอุปกรณ์ถ้ามี) คืนข้อความหมายเหตุ (ว่างถ้าสำเร็จ)"""
+    try:
+        image_urls, image_err = publish_line_images([image_b64], f"newitem{item_id}") if image_b64 else ([], "")
+        lines = [
+            f"รหัส: #{item_id}",
+            f"ชื่ออุปกรณ์: {name}",
+            f"หมวดหมู่: {category} / {subcategory}",
+            f"จำนวน: {int(quantity)} ชิ้น",
+            f"สภาพ: {status}",
+        ]
+        if alert_zero:
+            lines.append("🔔 เปิดแจ้งเตือนเมื่อจำนวนเหลือ 0")
+        if (note or "").strip():
+            lines.append(f"หมายเหตุ: {note.strip()}")
+        if not image_b64:
+            lines.append("📷 ไม่มีรูปภาพ")
+        elif image_err:
+            lines.append("📷 มีรูปในระบบ แต่แนบเข้า LINE ไม่ได้")
+        note_out = send_inspection_alert("", get_display_name(st.session_state.username), lines,
+                                         image_urls=image_urls, title="🆕 เพิ่มอุปกรณ์ใหม่เข้าคลัง")
+        if image_err:
+            note_out += f" (ส่งรูปเข้า LINE ไม่ได้: {image_err})"
+        return note_out
+    except Exception as e:
+        return f" (แต่ส่งแจ้ง LINE ไม่สำเร็จ: {e})"
+
 @st.cache_data(ttl=30, show_spinner=False)
 def get_defective_list():
     return list(db.defective_items.find({}, {"_id": 0, "photos": 0}).sort("id", -1).limit(500))
@@ -4374,15 +4401,20 @@ if st.session_state.role == ROLE_ADMIN:
                         if st.form_submit_button("บันทึกอุปกรณ์ใหม่", type="primary"):
                             if name.strip():
                                 new_id = get_next_sequence("items_id")
+                                new_img_b64 = compress_image_to_base64(uploaded_file)
                                 db.items.insert_one({
                                     "id": new_id, "name": name, "category": category, "subcategory": subcategory,
                                     "quantity": quantity, "orig_quantity": quantity, "status": status,
                                     "alert_zero": 1 if alert_zero else 0, "note": note,
-                                    "image": compress_image_to_base64(uploaded_file)
+                                    "image": new_img_b64
                                 })
                                 log_audit("ITEM_CREATE", new_id, after={"name": name, "category": category, "quantity": int(quantity), "status": status})
                                 refresh_items(images=uploaded_file is not None)
-                                done("เพิ่มอุปกรณ์สำเร็จ!")
+                                # แจ้ง LINE กลุ่ม: รายละเอียดอุปกรณ์ใหม่ + รูป (ถ้ามี)
+                                with st.spinner("กำลังส่งแจ้งเตือนเข้า LINE กลุ่ม..."):
+                                    new_line_note = notify_new_item_line(new_id, name.strip(), category, subcategory, quantity,
+                                                                         status, note, new_img_b64, alert_zero)
+                                done("เพิ่มอุปกรณ์สำเร็จ!" + (new_line_note or " และแจ้ง LINE กลุ่มแล้ว"))
                             else:
                                 st.error("กรุณากรอกชื่ออุปกรณ์")
 
