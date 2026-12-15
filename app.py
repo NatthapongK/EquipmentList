@@ -2527,6 +2527,43 @@ def migrate_inventory_items_v4():
         return "error"
 
 migrate_inventory_items_v4()
+
+@st.cache_resource(show_spinner=False)
+def migrate_inventory_items_v5():
+    """เพิ่มอุปกรณ์ช่างทั่วไปรายการ 87-90 เพียงครั้งเดียว
+    - ถ้ามีชื่อนี้อยู่แล้วในคลัง จะไม่เพิ่มซ้ำ
+    - ถ้ารหัสนี้ถูกใช้โดยอุปกรณ์ชิ้นอื่นแล้ว จะไม่ทับ แต่เพิ่มด้วยรหัสถัดไปแทน"""
+    try:
+        if db.settings.find_one({"key": "migration_inventory_items_v5"}):
+            return "already"
+        definitions = {
+            87: "พุกผีเสื้อ",
+            88: 'เคเบิ้ลไทร์ขนาด 4" สีขาว',
+            89: 'เคเบิ้ลไทร์ขนาด 4" สีดำ',
+            90: 'เคเบิ้ลไทร์ขนาด 12" สีดำ',
+        }
+        category, subcategory = "อุปกรณ์ช่าง", "อุปกรณ์ช่างทั่วไป"
+        db.counters.update_one({"_id": "items_id"}, {"$max": {"seq": 90}}, upsert=True)
+        for item_id, item_name in definitions.items():
+            if db.items.find_one({"name": item_name}, {"_id": 1}):
+                continue  # มีอุปกรณ์ชื่อนี้แล้ว ไม่เพิ่มซ้ำ
+            if db.items.find_one({"id": item_id}, {"_id": 1}):
+                item_id = get_next_sequence("items_id")  # รหัสถูกใช้แล้ว ใช้รหัสถัดไปแทน
+            # รายการใหม่เริ่มต้นที่ 1 หน่วย; ผู้ดูแลปรับจำนวนจริงได้ในหน้าคลัง
+            db.items.insert_one({
+                "id": item_id, "name": item_name,
+                "category": category, "subcategory": subcategory,
+                "quantity": 1, "orig_quantity": 1, "status": "ปกติ",
+                "alert_zero": 0, "note": "-", "image": None,
+            })
+        db.settings.update_one({"key": "migration_inventory_items_v5"},
+                               {"$set": {"value": "done", "at": get_now_str()}}, upsert=True)
+        get_items_df.clear()
+        return "migrated"
+    except Exception:
+        return "error"
+
+migrate_inventory_items_v5()
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
     st.session_state.role = None
