@@ -1806,6 +1806,14 @@ section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label:has(i
 .status-pill-top.warn { color: #FBBF24 !important; border-color: rgba(245, 158, 11, 0.38); background: rgba(245, 158, 11, 0.10); }
 .status-pill-top.bad { color: #F87171 !important; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.14); }
 .status-pill-top.info { color: #38BDF8 !important; border-color: rgba(56, 189, 248, 0.38); background: rgba(56, 189, 248, 0.10); }
+/* ปุ่ม Logout เล็กๆ ต่อท้ายชื่อช่างในแถบหัว */
+.logout-mini {
+  margin-left: 0.3rem; padding: 0.05rem 0.45rem; border-radius: 999px;
+  font-size: 0.66rem; font-weight: 700; line-height: 1.4; white-space: nowrap;
+  color: #FCA5A5 !important; text-decoration: none !important;
+  border: 1px solid rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.14);
+}
+.logout-mini:hover { color: #FFFFFF !important; background: rgba(239, 68, 68, 0.55); }
 
 /* --- GLASSY KPI CARDS (Admin Dashboard V2 Style) --- */
 .kpi-grid {
@@ -2586,6 +2594,28 @@ if stx is not None:
         saved_cookie_token = cookie_manager.get(cookie=LS_KEY)
     except Exception:
         cookie_manager = None
+
+def perform_logout(token=None):
+    """ออกจากระบบ: ลบ session ใน DB, ลบคุกกี้, ล้าง state และ query params"""
+    if token:
+        db.sessions.delete_one({"token": token})
+    if cookie_manager is not None:
+        try:
+            cookie_manager.delete(cookie=LS_KEY, key="logout_del_cookie")
+        except Exception:
+            pass
+    st.session_state.logged_in = False
+    st.session_state.role = None
+    st.session_state.username = ""
+    st.session_state.original_role = None
+    st.session_state.token = None
+    st.query_params.clear()
+
+
+# ปุ่ม Logout ท้ายชื่อช่างเป็นลิงก์ ?logout=1 (เปิดหน้าใหม่) จึงต้องจัดการก่อนกู้ session จากคุกกี้
+if st.query_params.get("logout"):
+    perform_logout(st.session_state.get("token") or st.query_params.get("token") or saved_cookie_token)
+    saved_cookie_token = None
 
 if not st.session_state.logged_in:
     cand_token = st.query_params.get("token") or saved_cookie_token
@@ -4054,19 +4084,7 @@ if st.session_state.role == ROLE_ADMIN:
                 if st.button("🔀 สลับเป็น 'ช่างประจำอาคารพิเศษ'", use_container_width=True):
                     switch_role(ROLE_TECH_SP)
             if st.button("🚪 ออกจากระบบ (Logout)", type="primary", use_container_width=True, key="sidebar_logout_btn"):
-                if st.session_state.get("token"):
-                    db.sessions.delete_one({"token": st.session_state.token})
-                if cookie_manager is not None:
-                    try:
-                        cookie_manager.delete(cookie=LS_KEY)
-                    except Exception:
-                        pass
-                st.session_state.logged_in = False
-                st.session_state.role = None
-                st.session_state.username = ""
-                st.session_state.original_role = None
-                st.session_state.token = None
-                st.query_params.clear()
+                perform_logout(st.session_state.get("token"))
                 st.rerun()
 
     # Admin Top Hero Banner
@@ -5458,7 +5476,7 @@ elif st.session_state.role in TECH_ROLES:
         <div class="s">ประจำวันที่ {get_now_str("%d/%m/%Y")}</div>
       </div>
       <div class="badge-row">
-        <span class="status-pill-top info">👷 {esc(get_display_name(st.session_state.username))} ({esc(st.session_state.role)})</span>
+        <span class="status-pill-top info">👷 {esc(get_display_name(st.session_state.username))} ({esc(st.session_state.role)})<a class="logout-mini" href="?logout=1" target="_self" title="ออกจากระบบ">🚪 Logout</a></span>
       </div>
     </div>
     """, unsafe_allow_html=True)
