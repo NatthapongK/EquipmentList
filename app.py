@@ -279,22 +279,35 @@ def get_next_sequence(name):
         {"_id": name}, {"$inc": {"seq": 1}}, upsert=True, return_document=pymongo.ReturnDocument.AFTER)
     return counter["seq"]
 
+# collection ที่สำรอง/กู้คืน (ข้อมูลหลักของเว็บ)
+# ไม่สำรองโดยตั้งใจ:
+#   - sessions: token ล็อกอิน ถ้ากู้คืนจะทำให้ทุกคนหลุดจากระบบ หรือทำให้ token เก่าที่ออกจากระบบไปแล้วกลับมาใช้ได้
+#   - shift_alert_log: ล็อกกันส่งแจ้งเตือนกะซ้ำ ถ้ากู้คืนแล้วรายการของวันนี้หาย LINE อาจแจ้งเตือนซ้ำ
+#   - counters: คำนวณใหม่จาก id สูงสุดของแต่ละ collection ตอนกู้คืน (BACKUP_COUNTERS)
 BACKUP_COLLECTIONS = [
     "items", "transactions", "inspections", "requisition_requests",
     "tech_users", "user_profiles", "settings", "audit_logs",
+    "defective_items", "tech_roster", "iot_logs",
 ]
+# collection ที่ไฟล์สำรองรุ่นแรก (format_version 1) ต้องมี ส่วนที่เพิ่มทีหลังถ้าไม่มีในไฟล์จะไม่แตะข้อมูลเดิม
+BACKUP_REQUIRED_COLLECTIONS = [
+    "items", "transactions", "inspections", "requisition_requests",
+    "tech_users", "user_profiles", "settings", "audit_logs",
+]
+BACKUP_FORMAT_VERSION = 2
 BACKUP_COUNTERS = {
     "items": "items_id",
     "transactions": "transactions_id",
     "inspections": "inspections_id",
     "requisition_requests": "requisition_requests_id",
     "tech_users": "tech_users_id",
+    "defective_items": "defective_items_id",
 }
 
 def make_database_backup():
     return {
         "app": "equipmentlist",
-        "format_version": 1,
+        "format_version": BACKUP_FORMAT_VERSION,
         "created_at": get_now_str(),
         "collections": {
             name: list(db[name].find({}))
@@ -303,20 +316,25 @@ def make_database_backup():
     }
 
 def validate_database_backup(payload):
-    if not isinstance(payload, dict) or payload.get("app") != "equipmentlist" or payload.get("format_version") != 1:
+    """คืน dict ของ collection ที่มีในไฟล์ (รองรับไฟล์สำรองรุ่นเก่าที่ยังไม่มี collection ใหม่)"""
+    if not isinstance(payload, dict) or payload.get("app") != "equipmentlist" or payload.get("format_version") not in (1, BACKUP_FORMAT_VERSION):
         raise ValueError("รูปแบบไฟล์สำรองไม่ถูกต้องหรือไม่รองรับ")
     collections = payload.get("collections")
-    if not isinstance(collections, dict) or any(name not in collections for name in BACKUP_COLLECTIONS):
+    if not isinstance(collections, dict) or any(name not in collections for name in BACKUP_REQUIRED_COLLECTIONS):
         raise ValueError("ไฟล์สำรองมีข้อมูลไม่ครบทุกหมวด")
-    for name in BACKUP_COLLECTIONS:
-        if not isinstance(collections[name], list) or any(not isinstance(doc, dict) for doc in collections[name]):
+    present = {name: collections[name] for name in BACKUP_COLLECTIONS if name in collections}
+    for name, docs in present.items():
+        if not isinstance(docs, list) or any(not isinstance(doc, dict) for doc in docs):
             raise ValueError(f"ข้อมูลในหมวด {name} ไม่ถูกต้อง")
-    return collections
+    return present
 
 def restore_database_backup(collections):
+    """แทนที่เฉพาะ collection ที่มีในไฟล์ ทั้งหมดอยู่ใน transaction เดียว ถ้าพังจะยกเลิกทั้งหมด"""
     with db.client.start_session() as mongo_session:
         with mongo_session.start_transaction():
             for name in BACKUP_COLLECTIONS:
+                if name not in collections:
+                    continue
                 collection = db[name]
                 collection.delete_many({}, session=mongo_session)
                 docs = collections[name]
@@ -324,6 +342,8 @@ def restore_database_backup(collections):
                     collection.insert_many(docs, ordered=True, session=mongo_session)
 
             for collection_name, counter_name in BACKUP_COUNTERS.items():
+                if collection_name not in collections:
+                    continue
                 max_id = max((int(doc.get("id", 0)) for doc in collections[collection_name]), default=0)
                 db.counters.update_one(
                     {"_id": counter_name}, {"$max": {"seq": max_id}},
@@ -5427,16 +5447,22 @@ if st.session_state.role == ROLE_ADMIN:
 
         with set_tab6:
             st.markdown("#### 🗄️ ส่งออกข้อมูลสำรอง")
-            st.caption("ไฟล์รวมข้อมูลอุปกรณ์ ประวัติยืม-คืน ผลตรวจ คำขอ บัญชีช่าง ชื่อแสดงผล การตั้งค่า และ Audit Log รวมรูปภาพที่เก็บในรายการด้วย")
-            backup_payload = make_database_backup()
-            backup_text = json_util.dumps(backup_payload, ensure_ascii=False, indent=2)
-            st.download_button(
-                "⬇️ ดาวน์โหลดไฟล์สำรองข้อมูล",
-                data=backup_text.encode("utf-8"),
-                file_name=f"equipmentlist_backup_{get_now_th().strftime('%Y%m%d_%H%M%S')}.json",
-                mime="application/json",
-                key="download_database_backup",
-            )
+            st.caption("ไฟล์รวมข้อมูลอุปกรณ์ ประวัติยืม-คืน ผลตรวจ คำขอ บัญชีช่าง ชื่อแสดงผล การตั้งค่า Audit Log ประวัติอุปกรณ์ชำรุด ตารางเวรช่าง และประวัติ IoT (น้ำ/ไฟ/Servo) รวมรูปภาพที่เก็บในระบบด้วย")
+            # ดึงข้อมูลเมื่อกดปุ่มเท่านั้น (ข้อมูลรวม iot_logs และรูปภาพอาจใหญ่ ไม่ควรโหลดทุกครั้งที่เปิดหน้า)
+            if st.button("📦 เตรียมไฟล์สำรองข้อมูล", key="prepare_database_backup"):
+                with st.spinner("กำลังรวบรวมข้อมูล..."):
+                    backup_payload = make_database_backup()
+                    st.session_state["database_backup_bytes"] = json_util.dumps(
+                        backup_payload, ensure_ascii=False, indent=2).encode("utf-8")
+                    st.session_state["database_backup_name"] = f"equipmentlist_backup_{get_now_th().strftime('%Y%m%d_%H%M%S')}.json"
+            if st.session_state.get("database_backup_bytes"):
+                st.download_button(
+                    "⬇️ ดาวน์โหลดไฟล์สำรองข้อมูล",
+                    data=st.session_state["database_backup_bytes"],
+                    file_name=st.session_state["database_backup_name"],
+                    mime="application/json",
+                    key="download_database_backup",
+                )
 
             st.markdown("#### ♻️ กู้คืนข้อมูลจากไฟล์สำรอง")
             st.warning("การกู้คืนจะแทนที่ข้อมูลในหมวดที่อยู่ในไฟล์สำรองทั้งหมด ควรดาวน์โหลดไฟล์สำรองปัจจุบันเก็บไว้ก่อน")
@@ -5448,9 +5474,13 @@ if st.session_state.role == ROLE_ADMIN:
             if uploaded_backup is not None:
                 try:
                     backup_collections = validate_database_backup(json_util.loads(uploaded_backup.getvalue().decode("utf-8")))
-                    preview_counts = {name: len(backup_collections[name]) for name in BACKUP_COLLECTIONS}
+                    preview_rows = [
+                        {"หมวดข้อมูล": name,
+                         "จำนวนรายการในไฟล์": len(backup_collections[name]) if name in backup_collections else "ไม่มีในไฟล์ (คงข้อมูลเดิม)"}
+                        for name in BACKUP_COLLECTIONS
+                    ]
                     st.dataframe(
-                        pd.DataFrame([{"หมวดข้อมูล": name, "จำนวนรายการในไฟล์": count} for name, count in preview_counts.items()]),
+                        pd.DataFrame(preview_rows).astype({"จำนวนรายการในไฟล์": str}),
                         use_container_width=True,
                         hide_index=True,
                     )
@@ -5469,6 +5499,7 @@ if st.session_state.role == ROLE_ADMIN:
                                 clear_inspection_cache()
                                 get_tech_users_df.clear()
                                 get_settings_val.clear()
+                                clear_defect_cache()
                                 log_audit("DATABASE_RESTORE", "backup", detail=f"Restored backup created at {uploaded_backup.name}")
                                 done("กู้คืนข้อมูลสำเร็จแล้ว")
                             except Exception as restore_error:
