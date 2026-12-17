@@ -55,6 +55,16 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
+# ส่วนแสดงข้อมูลสดของหน้าแอดมิน: วาดใหม่เฉพาะส่วนนั้นทุก N วินาที (ดู live_fragment)
+ADMIN_LIVE_REFRESH_SEC = 10
+_st_fragment = getattr(st, "fragment", None)
+
+def live_fragment(fn):
+    """ห่อฟังก์ชันแสดงผลให้วาดใหม่เองทุก ADMIN_LIVE_REFRESH_SEC วินาที (เฉพาะส่วนนั้น)"""
+    if _st_fragment is None:
+        return fn  # Streamlit รุ่นเก่า: แสดงตามปกติ อัปเดตเมื่อผู้ใช้โต้ตอบ
+    return _st_fragment(run_every=ADMIN_LIVE_REFRESH_SEC)(fn)
+
 ROLE_ADMIN = "ผู้ออกแบบ/ดูแลระบบ"
 ROLE_TECH = "ช่างประจำอาคาร"
 ROLE_TECH_SP = "ช่างประจำอาคารพิเศษ"
@@ -1245,6 +1255,7 @@ def water_diag_rows_html(w, on):
         rows.append('<div class="row muted">RSSI: ยังไม่มีข้อมูล</div>')
     return "".join(rows)
 
+@live_fragment
 def render_water_pump_cards(mgr, pump_meta):
     """การ์ดสถานะปั๊ม (NORMAL/ALARM/OFFLINE) คลิกที่การ์ดเพื่อเปิดดูสถานะการเชื่อมต่อของบอร์ด"""
     with mgr.lock:
@@ -1258,7 +1269,7 @@ def render_water_pump_cards(mgr, pump_meta):
         pill_c = "pill-off" if not on_val else ("pill-alarm" if st_val == "ALARM" else "pill-normal")
         pill_t = "OFFLINE" if not on_val else st_val
         col.markdown(
-            f'<details class="iot-card wpump-card"><summary>'
+            f'<details class="live iot-card wpump-card"><summary>'
             f'<div class="hd">{esc(title)}</div>'
             f'<div class="bd"><span class="nm">{esc(desc)}</span><span class="pill {pill_c}">{pill_t}</span></div>'
             f'<div class="hint">🩺 คลิกดูสถานะการเชื่อมต่อ</div></summary>'
@@ -1266,6 +1277,7 @@ def render_water_pump_cards(mgr, pump_meta):
             unsafe_allow_html=True
         )
 
+@live_fragment
 def render_water_diag_history(pump_meta):
     """ประวัติสาเหตุการหลุด และการเปลี่ยนสถานะออนไลน์/ออฟไลน์จาก iot_logs"""
     with st.expander("📜 ประวัติสาเหตุการหลุด / ออฟไลน์-ออนไลน์ของบอร์ด (100 รายการล่าสุด)"):
@@ -2490,6 +2502,9 @@ section[data-testid="stSidebar"] {
 @keyframes cntUp { from { --num: 0; } to { --num: var(--n); } }
 
 @keyframes riseIn { from { opacity: 0; transform: translateY(16px) scale(.97); } to { opacity: 1; transform: none; } }
+/* ส่วนข้อมูลสด (live_fragment) วาดใหม่เมื่อข้อมูลเปลี่ยน: ปิดแอนิเมชันตอนปรากฏ ไม่ให้กระพริบ (ไฟกะพริบสถานะ ALARM ยังอยู่) */
+.live, .live .glass-kpi, .live .val { animation: none !important; }
+.live .cnt { animation: none !important; --num: var(--n); }
 .app-hero, .glass-kpi, .iot-card, .req-banner, [data-testid="stExpander"], [data-testid="stAlert"], [data-testid="stDataFrame"] {
   animation: riseIn .6s cubic-bezier(.2,.8,.2,1) backwards;
 }
@@ -3003,21 +3018,24 @@ abn_statuses = ['ชำรุด', 'อุปกรณ์หมด'] if is_tech_
 abn_label = "ชำรุด / กำลังใช้งาน / หมด"
 abn_title = "อุปกรณ์ชำรุด/กำลังใช้งาน/หมด"
 
-if not items_df.empty:
-    abnormal_items = items_df[
-        items_df['status'].isin(abn_statuses) |
-        items_df['status'].str.startswith('กำลังใช้งาน', na=False) |
-        items_df['status'].str.contains('กำลังใช้งาน', na=False)
+def compute_inventory_alerts(df):
+    """คืน (อุปกรณ์ผิดปกติ, อุปกรณ์ทั่วไปใกล้หมด) จากตารางคลัง"""
+    if df.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    abnormal = df[
+        df['status'].isin(abn_statuses) |
+        df['status'].str.startswith('กำลังใช้งาน', na=False) |
+        df['status'].str.contains('กำลังใช้งาน', na=False)
     ]
-    if "alert_threshold" in items_df.columns:
-        item_thresholds = pd.to_numeric(items_df["alert_threshold"], errors="coerce").fillna(low_stock_limit)
+    if "alert_threshold" in df.columns:
+        item_thresholds = pd.to_numeric(df["alert_threshold"], errors="coerce").fillna(low_stock_limit)
     else:
-        item_thresholds = pd.Series(low_stock_limit, index=items_df.index, dtype="float64")
-    thr = item_thresholds.where(items_df['alert_zero'] != 1, 0)
-    low_stock_items = items_df[(items_df['subcategory'] != 'เครื่องมือช่าง') & (items_df['quantity'] <= thr)]
-else:
-    abnormal_items = pd.DataFrame()
-    low_stock_items = pd.DataFrame()
+        item_thresholds = pd.Series(low_stock_limit, index=df.index, dtype="float64")
+    thr = item_thresholds.where(df['alert_zero'] != 1, 0)
+    low = df[(df['subcategory'] != 'เครื่องมือช่าง') & (df['quantity'] <= thr)]
+    return abnormal, low
+
+abnormal_items, low_stock_items = compute_inventory_alerts(items_df)
 
 borrowed_cnt = len(active_borrows)
 abn_cnt, low_cnt = len(abnormal_items), len(low_stock_items)
@@ -4273,40 +4291,23 @@ def _render_tech_inspection_tab(tech_category_choice):
         else:
             st.info("ไม่มีอุปกรณ์สระว่ายน้ำในระบบ")
 
-# ---------- รีเฟรชหน้าแอดมินอัตโนมัติเมื่อข้อมูลเปลี่ยน ----------
-# Streamlit วาดหน้าใหม่เฉพาะตอนผู้ใช้กดหรือเลือกอะไร ข้อมูลจาก MQTT (เธรดเบื้องหลัง) และข้อมูลที่ผู้ใช้อื่น/งานเบื้องหลัง
-# เขียนลง MongoDB จึงไม่ขึ้นจนกว่าจะสลับเมนู: ใช้ fragment ตรวจ "ลายเซ็นข้อมูล" ทุก ADMIN_LIVE_REFRESH_SEC วินาที
-# แล้วสั่งรันทั้งหน้าใหม่เฉพาะเมื่อข้อมูลเปลี่ยนจริง (ไม่กระพริบเมื่อไม่มีอะไรเปลี่ยน)
-ADMIN_LIVE_REFRESH_SEC = 10
+# ---------- อัปเดตข้อมูลสดในหน้าแอดมิน (ไม่รันทั้งหน้า จึงไม่กระพริบ) ----------
+# Streamlit วาดหน้าใหม่เฉพาะตอนผู้ใช้กด/เลือก ข้อมูลจาก MQTT (เธรดเบื้องหลัง) และที่ผู้อื่นเขียนลง MongoDB จึงไม่ขึ้นเอง
+# แต่ละจุดที่แสดงข้อมูลสด (การ์ดสถานะ, ตารางประวัติ ฯลฯ) ห่อด้วย live_fragment: วาดใหม่เฉพาะจุดนั้นทุก N วินาที
+# ส่วนอื่นของหน้า (ฟอร์ม, ปุ่ม, กราฟ) ไม่ถูกวาดใหม่ ถ้าข้อมูลไม่เปลี่ยน React จะไม่แตะ DOM เลย
 
-def _iot_signature(mgr, module):
-    """ลายเซ็นสถานะ IoT ในหน่วยความจำ (ไม่ query ฐานข้อมูล) เฉพาะส่วนที่หน้านั้นแสดง"""
-    with mgr.lock:
-        sig = [mgr.connected, mgr.servo_status, mgr.servo_last_update, mgr.fire_status, mgr.fire_location,
-               mgr.fire_dev_state, tuple(sorted(mgr.water_status.items())), tuple(sorted(mgr.water_online.items())),
-               tuple(sorted(mgr.fire_zones.items()))]
-        if module.startswith("💧 5."):  # หน้า Water: สาเหตุการหลุดและ RSSI ของบอร์ด
-            sig.append(tuple((k, w.get("cause_at"), w.get("rssi"), w.get("last_offline"), w.get("last_online"))
-                             for k, w in sorted(mgr.water_diag.items())))
-        if module.startswith("⚙️ 8."):  # แท็บ MQTT Live: ข้อความใหม่
-            sig.append(mgr.raw_mqtt_feed[0]["datetime"] if mgr.raw_mqtt_feed else "")
-    return tuple(sig)
-
-def _db_signature(module):
+def _db_signature():
     """ลายเซ็นข้อมูลที่ผู้ใช้อื่นหรือ GitHub Actions เขียนลง MongoDB (query ด้วย index ทีละ 1 เอกสาร)"""
     def last(coll, field, query=None):
         d = db[coll].find_one(query or {}, {"_id": 0, field: 1}, sort=[(field, -1)])
         return d.get(field) if d else None
-    sig = (
+    return (
         last("inspections", "id"), last("transactions", "id"),
         db.transactions.count_documents({"status": "กำลังยืม"}),
         last("requisition_requests", "id"), db.requisition_requests.count_documents({"status": "รออนุมัติ"}),
         last("defective_items", "id"), db.defective_items.count_documents({"status": "รอดำเนินการ"}),
         last("shift_alert_log", "at"),
     )
-    if module.startswith("⚙️ 8."):
-        sig += (last("audit_logs", "datetime"),)
-    return sig
 
 def _clear_shared_caches():
     refresh_items()
@@ -4316,37 +4317,298 @@ def _clear_shared_caches():
     get_inspection_count.clear()
     clear_defect_cache()
 
-def _admin_live_refresh(module):
-    key_iot, key_db = f"_live_iot::{module}", f"_live_db::{module}"
+@live_fragment
+def admin_cache_watch():
+    """ไม่มีส่วนแสดงผล: ถ้าข้อมูลในฐานข้อมูลเปลี่ยน ล้างแคช เพื่อให้จุดแสดงผลสดรอบถัดไปได้ข้อมูลใหม่"""
     try:
-        iot_sig = _iot_signature(iot_mgr, module)
-        db_sig = _db_signature(module)
+        sig = _db_signature()
     except Exception:
-        return  # ฐานข้อมูลสะดุดชั่วคราว: รอบถัดไปลองใหม่ ไม่ทำให้หน้าเสีย
-    old_iot, old_db = st.session_state.get(key_iot), st.session_state.get(key_db)
-    st.session_state[key_iot], st.session_state[key_db] = iot_sig, db_sig
-    if old_iot is None or old_db is None:
-        return  # รอบแรกของหน้านี้: จำลายเซ็นไว้เฉยๆ
-    if db_sig != old_db:
-        _clear_shared_caches()  # ไม่ให้แคช 15-30 วินาทีบังข้อมูลใหม่
-    if (iot_sig != old_iot or db_sig != old_db) and _in_live_fragment():
-        st.rerun(scope="app")
+        return  # ฐานข้อมูลสะดุดชั่วคราว รอบถัดไปลองใหม่
+    old = st.session_state.get("_live_db_sig")
+    st.session_state["_live_db_sig"] = sig
+    if old is not None and old != sig:
+        _clear_shared_caches()
 
-def _in_live_fragment():
-    return st.session_state.get("_live_fragment_tick", False)
+# ---------- ส่วนแสดงข้อมูลสดของหน้าแอดมิน (แต่ละส่วนวาดใหม่เองเฉพาะตัว) ----------
+@live_fragment
+def render_sidebar_telemetry():
+    mqtt_badge = "🟢 Online" if iot_mgr.connected else "🔴 Offline"
+    servo_badge = "🔓 OPEN" if iot_mgr.servo_status == "UP" else "🔒 LOCK"
+    fire_badge = "🚨 ALERT" if iot_mgr.fire_status == "ALERT" else "🟢 NORMAL"
+    water_any_alarm = any(v == "ALARM" for v in iot_mgr.water_status.values())
+    water_badge = "🚨 ALARM" if water_any_alarm else "🟢 NORMAL"
 
-if _fragment is not None and getattr(st, "fragment", None) is not None:
-    @st.fragment(run_every=ADMIN_LIVE_REFRESH_SEC)
-    def admin_live_refresh(module):
-        # รอบที่ fragment รันเอง (ทุก N วินาที) -> ถ้าข้อมูลเปลี่ยน สั่งรันทั้งหน้า
-        st.session_state["_live_fragment_tick"] = True
-        try:
-            _admin_live_refresh(module)
-        finally:
-            st.session_state["_live_fragment_tick"] = False
-else:
-    def admin_live_refresh(module):
-        pass  # Streamlit รุ่นที่ไม่มี st.fragment: ไม่มีรีเฟรชอัตโนมัติ
+    st.markdown(f"""
+    <div style="font-size:0.77rem; line-height:1.85; background:rgba(15,23,42,0.55); padding:0.65rem 0.8rem; border-radius:12px; border:1px solid var(--glass-border);">
+      <div><b>MQTT Broker:</b> {mqtt_badge}</div>
+      <div><b>Servo Drawer:</b> {servo_badge}</div>
+      <div><b>Water Pumps:</b> {water_badge}</div>
+      <div><b>Fire Alarm:</b> {fire_badge}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+@live_fragment
+def render_admin_hero():
+    mqtt_cls = "ok" if iot_mgr.connected else "bad"
+    mqtt_txt = "MQTT: ONLINE" if iot_mgr.connected else "MQTT: OFFLINE"
+    _fire_online = iot_mgr.fire_device_online()
+    if not _fire_online:
+        fire_cls, fire_txt = "bad", "FIRE: ESP32 OFFLINE"
+    elif iot_mgr.fire_status == "ALERT":
+        fire_cls, fire_txt = "bad", "FIRE: ALERT"
+    else:
+        fire_cls, fire_txt = "ok", "FIRE: CLEAR · ONLINE"
+    water_alarm_cnt = sum(1 for v in iot_mgr.water_status.values() if v == "ALARM")
+    water_cls = "bad" if water_alarm_cnt > 0 else "ok"
+    water_txt = f"WATER ALARM: {water_alarm_cnt}" if water_alarm_cnt else "WATER: NORMAL"
+    servo_cls = "info" if iot_mgr.servo_status == "UP" else "ok"
+    servo_txt = "DRAWER: OPEN" if iot_mgr.servo_status == "UP" else "DRAWER: LOCK"
+
+    st.markdown(f"""
+    <div class="app-hero live">
+      <div>
+        <div class="t">🛠️ KAVE TOWN SHIFT · ADMIN COMMAND DASHBOARD</div>
+        <div class="s">วันที่ {get_now_str("%d/%m/%Y %H:%M")} · ผู้ดูแลระบบ: <b>{esc(get_display_name(st.session_state.username))}</b></div>
+      </div>
+      <div class="badge-row">
+        <span class="status-pill-top {mqtt_cls}">📡 {mqtt_txt}</span>
+        <span class="status-pill-top {servo_cls}">🗄️ {servo_txt}</span>
+        <span class="status-pill-top {water_cls}">💧 {water_txt}</span>
+        <span class="status-pill-top {fire_cls}">🔥 {fire_txt}</span>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    pending_reqs_all = get_pending_reqs()  # ข้อมูลสด (แคชถูกล้างเมื่อมีคำขอใหม่)
+    overdue_reqs = [r for r in pending_reqs_all if (request_age_hours(r) or 0) >= pending_req_alert_hours]
+    if pending_reqs_all:
+        st.markdown(
+            f'<div class="req-banner live"><div style="font-size:1.5rem;">📥</div><div>'
+            f'<div style="font-weight:700; color:#E0F2FE;">มีคำขอเบิกของรออนุมัติ {len(pending_reqs_all)} รายการ</div>'
+            f'<div style="font-size:0.78rem; color:#BAE6FD;">ไปที่เมนู "2. คลังอุปกรณ์ช่าง & สระว่ายน้ำ -> อนุมัติคำขอเพิ่มอุปกรณ์" เพื่อพิจารณา</div></div></div>',
+            unsafe_allow_html=True
+        )
+
+    system_alert_messages = []
+    if overdue_reqs:
+        system_alert_messages.append(
+            f"มีคำขอ {len(overdue_reqs)} รายการรออนุมัติเกิน {pending_req_alert_hours} ชั่วโมง"
+        )
+    if not iot_mgr.connected:
+        system_alert_messages.append("MQTT Broker ขาดการเชื่อมต่อ")
+    offline_water_nodes = [
+        {"A": "อาคาร A", "B": "อาคาร B", "C": "อาคาร C", "D": "อาคาร D", "UNDERGROUND": "สระว่ายน้ำใต้ดิน"}.get(node, node)
+        for node, online in iot_mgr.water_online.items() if not online
+    ]
+    if offline_water_nodes:
+        system_alert_messages.append("จุดตรวจวัดน้ำออฟไลน์: " + ", ".join(offline_water_nodes))
+    if system_alert_messages:
+        with st.expander(f"🔔 การแจ้งเตือนระบบ ({len(system_alert_messages)})", expanded=True):
+            for alert_message in system_alert_messages:
+                st.warning(alert_message)
+
+@live_fragment
+def render_overview_kpis(soc_disp, pv_disp):
+    items_df = get_items_df()
+    abnormal, low = compute_inventory_alerts(items_df)
+    abn_cnt, low_cnt = len(abnormal), len(low)
+    borrowed_cnt = len(get_active_borrows())
+    pending_reqs_all = get_pending_reqs()
+    water_alarm_cnt = sum(1 for v in iot_mgr.water_status.values() if v == "ALARM")
+    st.markdown(f"""
+    <div class="kpi-grid live">
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">รายการอุปกรณ์ทั้งหมด</span><span class="ic-badge">🛠️</span></div>
+        <div class="val"><span class="cnt" style="--n:{len(items_df)}"></span></div>
+        <div class="sub">สภาพปกติพร้อมใช้งาน {len(items_df) - abn_cnt} รายการ</div>
+      </div>
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">ชำรุด / กำลังใช้งาน / หมด</span><span class="ic-badge">⚠️</span></div>
+        <div class="val" style="color:{'#F87171' if abn_cnt else '#34D399'} !important;"><span class="cnt" style="--n:{abn_cnt}"></span></div>
+        <div class="sub">สต็อกเหลือน้อยกว่าเกณฑ์: {low_cnt} รายการ</div>
+      </div>
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">กำลังถูกยืม / รออนุมัติเบิก</span><span class="ic-badge">📦</span></div>
+        <div class="val"><span class="cnt" style="--n:{borrowed_cnt}"></span> / <span class="cnt" style="--n:{len(pending_reqs_all)}"></span></div>
+        <div class="sub">ยืมอยู่ {borrowed_cnt} รายการ · รออนุมัติ {len(pending_reqs_all)} รายการ</div>
+      </div>
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">ระบบปั๊มน้ำ (Water Alarm)</span><span class="ic-badge">💧</span></div>
+        <div class="val" style="color:{'#F87171' if water_alarm_cnt else '#34D399'} !important;">{'ALARM ('+str(water_alarm_cnt)+')' if water_alarm_cnt else 'NORMAL'}</div>
+        <div class="sub">ออนไลน์ {sum(1 for v in iot_mgr.water_online.values() if v)}/5 จุดตรวจวัด</div>
+      </div>
+      <div class="glass-kpi">
+        <div class="top"><span class="lbl">ระบบอัคคีภัย & โซลาร์เซลล์</span><span class="ic-badge">☀️</span></div>
+        <div class="val">{('OFFLINE' if not iot_mgr.fire_device_online() else iot_mgr.fire_status)} · {soc_disp}</div>
+        <div class="sub">PV Input: {pv_disp}</div>
+      </div>
+    </div>
+    """, unsafe_allow_html=True)
+
+@live_fragment
+def render_overview_iot_cards():
+    st.markdown("#### 💧 สถานะปั๊มน้ำและจุดตรวจจับน้ำท่วม (5 จุด)")
+    p_cols = st.columns(5)
+    p_labels = [("A", "อาคาร A"), ("B", "อาคาร B"), ("C", "อาคาร C"), ("D", "อาคาร D"), ("UNDERGROUND", "สระว่ายน้ำใต้ดิน")]
+    for idx, (pk, pname) in enumerate(p_labels):
+        st_val = iot_mgr.water_status.get(pk, "NORMAL")
+        on_val = iot_mgr.water_online.get(pk, True)
+        pill_c = "pill-off" if not on_val else ("pill-alarm" if st_val == "ALARM" else "pill-normal")
+        pill_t = "OFFLINE" if not on_val else st_val
+        p_cols[idx].markdown(
+            f'<div class="live iot-card water-status-card"><div class="hd">{pname}</div>'
+            f'<div class="bd"><span class="pill {pill_c}">{pill_t}</span></div></div>',
+            unsafe_allow_html=True
+        )
+
+    st.markdown("#### 🔥 สถานะโซนแจ้งเตือนอัคคีภัย (Fire Alarm Zones)")
+    f_cols = st.columns(4)
+    f_labels = [("A", "อาคาร A"), ("B", "อาคาร B"), ("C", "อาคาร C"), ("D", "อาคาร D")]
+    for idx, (fk, fname) in enumerate(f_labels):
+        fst = iot_mgr.fire_zones.get(fk, "NORMAL")
+        fc = "pill-alarm" if fst == "ALERT" else "pill-normal"
+        f_cols[idx].markdown(
+            f'<div class="live iot-card">'
+            f'<div class="bd"><span class="nm">{fname}</span>'
+            f'<span class="pill {fc}">{fst}</span></div></div>',
+            unsafe_allow_html=True
+        )
+
+@live_fragment
+def render_drawer_vault():
+    # สถานะที่ใช้แสดงในตู้เซฟ: ถ้าเพิ่งสั่งงานและบอร์ดยังไม่ยืนยัน ให้เล่นอนิเมชั่นไปยังสถานะเป้าหมายก่อน
+    servo_cmd = st.session_state.get("servo_cmd")
+    if servo_cmd and (iot_mgr.servo_status == servo_cmd["target"] or time.time() - servo_cmd["ts"] > 45):
+        st.session_state.pop("servo_cmd", None)
+        servo_cmd = None
+    eff_state = servo_cmd["target"] if servo_cmd else iot_mgr.servo_status
+    prev_state = st.session_state.get("servo_view_prev", eff_state)
+
+    show_html_frame(_vault_html(eff_state, prev_state, bool(servo_cmd)), 580)
+    st.session_state["servo_view_prev"] = eff_state  # จำสถานะที่แสดงล่าสุด เพื่อเล่นอนิเมชั่นเฉพาะตอนสถานะเปลี่ยน
+
+@live_fragment
+def render_drawer_status():
+    is_up = iot_mgr.servo_status == "UP"
+    st.markdown(f"""
+    <div class="glass-kpi live" style="padding:1.35rem;">
+      <div class="top"><span class="lbl">CURRENT SERVO POSITION</span><span class="ic-badge">{'🔓' if is_up else '🔒'}</span></div>
+      <div class="val" style="font-size:1.7rem; color:{'#38BDF8' if is_up else '#34D399'} !important;">
+        {'OPEN (เปิด 0°)' if is_up else 'LOCK (ล็อก 180°)'}
+      </div>
+      <div class="sub">อัปเดตสถานะล่าสุด: {iot_mgr.servo_last_update}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if is_up and iot_mgr.servo_open_since:
+        _elapsed = int(time.time() - iot_mgr.servo_open_since)
+        _remain = max(0, SERVO_AUTO_LOCK_SECONDS - _elapsed)
+        st.warning(f"⏱️ ลิ้นชักเปิดค้างมาแล้ว {_elapsed // 60} นาที · จะล็อกอัตโนมัติในอีก {_remain // 60} นาที {_remain % 60} วินาที "
+                   f"(ครบ {SERVO_AUTO_LOCK_SECONDS // 60} นาที)")
+
+@live_fragment
+def render_servo_logs():
+    servo_db_logs = list(db.iot_logs.find({"system": "SERVO"}, {"_id": 0}).sort("datetime", -1).limit(50))
+    if servo_db_logs:
+        st.dataframe(pd.DataFrame(servo_db_logs), use_container_width=True, hide_index=True)
+    else:
+        st.info("ยังไม่มีประวัติการสั่งเปิด-ปิดลิ้นชัก")
+
+@live_fragment
+def render_fire_main_status():
+    is_alert = iot_mgr.fire_status == "ALERT"
+    st.markdown(f"""
+    <div class="glass-kpi live" style="padding:1.2rem;">
+      <div class="top"><span class="lbl">MAIN FIRE ALARM STATUS</span><span class="ic-badge">🔥</span></div>
+      <div class="val" style="color:{'#F87171' if is_alert else '#34D399'} !important;">
+        {'🚨 FIRE ALERT! ตรวจพบสัญญาณเตือนภัย' if is_alert else '✅ NORMAL (CLEAR) สถานะปกติ'}
+      </div>
+      <div class="sub">ตำแหน่งล่าสุด: <b>{esc(iot_mgr.fire_location)}</b></div>
+    </div>
+    """, unsafe_allow_html=True)
+
+@live_fragment
+def render_fire_zones():
+    z_cols = st.columns(4)
+    z_items = [
+        ("A", "อาคาร A (ชั้น 1-8 โซน 1-3)"),
+        ("B", "อาคาร B (ชั้น 1-8 โซน 1-3)"),
+        ("C", "อาคาร C (ชั้น 1-8 โซน 1-3)"),
+        ("D", "อาคาร D (ชั้น 1-8 โซน 1-3)"),
+        ("CLUB", "สโมสร / Pavilion"),
+        ("LIBRARY", "ห้องสมุด (Library)"),
+        ("ST", "บันไดหนีไฟ (A/B/C/D-ST1,2)"),
+        ("UNKNOWN", "ไม่ระบุโซน (Unspecified)"),
+    ]
+    for idx, (zk, zlabel) in enumerate(z_items):
+        zst = iot_mgr.fire_zones.get(zk, "NORMAL")
+        zc = "pill-alarm" if zst == "ALERT" else "pill-normal"
+        z_cols[idx % 4].markdown(
+            f'<div class="live iot-card" style="margin-bottom:0.6rem;"><div class="hd">{zk} ZONE</div>'
+            f'<div class="bd"><span class="nm" style="font-size:0.88rem;">{zlabel}</span>'
+            f'<span class="pill {zc}">{zst}</span></div></div>',
+            unsafe_allow_html=True
+        )
+
+@live_fragment
+def render_mqtt_feed():
+    if iot_mgr.raw_mqtt_feed:
+        st.dataframe(pd.DataFrame(iot_mgr.raw_mqtt_feed), use_container_width=True, hide_index=True)
+    else:
+        st.info("ยังไม่มีข้อความ MQTT เข้ามาในเซสชันนี้")
+
+@live_fragment
+def render_shift_alert_history():
+    st.caption("ระบบบันทึกผลของแต่ละกะหลังสิ้นสุดช่วงส่งผลตรวจแล้วเท่านั้น (เช่น กะ 1 บันทึกหลัง 10:00 น.) "
+               "ช่วงของวันนี้ที่ยังไม่ปิดจึงแสดงสถานะสดจากผลตรวจที่ส่งเข้ามา และยังไม่ถูกบันทึก")
+    _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
+                  "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
+                  "checking": "⏳ กำลังตรวจ / ค้าง"}
+    _now_h = get_now_th()
+    _today_h = _now_h.strftime("%Y-%m-%d")
+    _now_hs = _now_h.strftime("%Y-%m-%d %H:%M:%S")
+    _logged = {d.get("key") for d in db.shift_alert_log.find({"date": _today_h}, {"_id": 0, "key": 1})}
+    _live_rows = []
+    # สถานะสดของช่วงวันนี้ที่ยังไม่มีบันทึก (ยังไม่ปิดช่วง หรือรอรอบตรวจถัดไป)
+    for _k, (_lbl, _s_hm, _e_hm) in SHIFT_WINDOWS.items():
+        if f"{_today_h}|{_k}" in _logged:
+            continue
+        _w_start, _w_end = f"{_today_h} {_s_hm}:00", f"{_today_h} {_e_hm}:59"
+        if _now_hs < _w_start:
+            _live_st, _live_detail = "🕒 ยังไม่ถึงช่วง", f"เริ่มส่งผลตรวจได้ {_s_hm} น."
+        else:
+            _insp = list(db.inspections.find({"inspection_date": {"$gte": _w_start, "$lte": _w_end}},
+                                             {"_id": 0, "inspection_date": 1}).sort("inspection_date", -1).limit(1))
+            _n = db.inspections.count_documents({"inspection_date": {"$gte": _w_start, "$lte": _w_end}}) if _insp else 0
+            _closed = _now_hs > _w_end
+            if _insp:
+                _live_st = "✅ ส่งผลตรวจแล้ว"
+                _live_detail = f"{_n} รายการ ล่าสุด {str(_insp[0]['inspection_date'])[11:16]} น."
+            else:
+                _live_st = "⏳ ยังไม่มีผลตรวจ"
+                _live_detail = f"ช่วงส่งผล {_s_hm}-{_e_hm} น."
+            _live_detail += " · ปิดช่วงแล้ว รอระบบตรวจบันทึก" if _closed else " · ยังไม่ปิดช่วง (ยังไม่บันทึก)"
+        _live_rows.append({"วันที่": _today_h, "กะ": _lbl, "สถานะ": _live_st, "รายละเอียด": _live_detail, "ตรวจเมื่อ": "สด"})
+    _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
+    _hist_rows = [{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS.get(r.get("shift"), (r.get("shift"),))[0],
+                   "สถานะ": _status_th.get(r.get("status"), r.get("status")),
+                   "รายละเอียด": r.get("detail", ""), "ตรวจเมื่อ": r.get("at", "")} for r in _log_rows]
+    if _live_rows or _hist_rows:
+        st.dataframe(pd.DataFrame(list(reversed(_live_rows)) + _hist_rows), hide_index=True, use_container_width=True)
+    else:
+        st.caption("ยังไม่มีประวัติการแจ้งเตือน")
+
+@live_fragment
+def render_audit_log():
+    audit_rows = list(db.audit_logs.find({}, {"_id": 0}).sort("datetime", -1).limit(500))
+    if audit_rows:
+        audit_df = pd.DataFrame(audit_rows)
+        if "actor" in audit_df.columns:
+            audit_df["actor"] = audit_df["actor"].map(get_display_name)
+        audit_df = audit_df.rename(columns={"datetime": "เวลา", "actor": "ผู้กระทำ", "role": "บทบาท", "action": "การกระทำ", "target": "รายการ", "before": "ค่าก่อน", "after": "ค่าหลัง", "detail": "รายละเอียด"})
+        st.dataframe(audit_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("ยังไม่มีประวัติการกระทำ")
 
 if st.session_state.role == ROLE_ADMIN:
     ADMIN_NAV_ITEMS = [
@@ -4387,20 +4649,7 @@ if st.session_state.role == ROLE_ADMIN:
 
         st.markdown("---")
         st.caption("SYSTEM TELEMETRY")
-        mqtt_badge = "🟢 Online" if iot_mgr.connected else "🔴 Offline"
-        servo_badge = "🔓 OPEN" if iot_mgr.servo_status == "UP" else "🔒 LOCK"
-        fire_badge = "🚨 ALERT" if iot_mgr.fire_status == "ALERT" else "🟢 NORMAL"
-        water_any_alarm = any(v == "ALARM" for v in iot_mgr.water_status.values())
-        water_badge = "🚨 ALARM" if water_any_alarm else "🟢 NORMAL"
-
-        st.markdown(f"""
-        <div style="font-size:0.77rem; line-height:1.85; background:rgba(15,23,42,0.55); padding:0.65rem 0.8rem; border-radius:12px; border:1px solid var(--glass-border);">
-          <div><b>MQTT Broker:</b> {mqtt_badge}</div>
-          <div><b>Servo Drawer:</b> {servo_badge}</div>
-          <div><b>Water Pumps:</b> {water_badge}</div>
-          <div><b>Fire Alarm:</b> {fire_badge}</div>
-        </div>
-        """, unsafe_allow_html=True)
+        render_sidebar_telemetry()
 
         if st.button("🔄 รีเฟรชการเชื่อมต่อ MQTT", use_container_width=True):
             iot_mgr.connect()
@@ -4418,63 +4667,9 @@ if st.session_state.role == ROLE_ADMIN:
 
     # Admin Top Hero Banner
     cfg_iot = get_iot_config()
-    mqtt_cls = "ok" if iot_mgr.connected else "bad"
-    mqtt_txt = "MQTT: ONLINE" if iot_mgr.connected else "MQTT: OFFLINE"
-    _fire_online = iot_mgr.fire_device_online()
-    if not _fire_online:
-        fire_cls, fire_txt = "bad", "FIRE: ESP32 OFFLINE"
-    elif iot_mgr.fire_status == "ALERT":
-        fire_cls, fire_txt = "bad", "FIRE: ALERT"
-    else:
-        fire_cls, fire_txt = "ok", "FIRE: CLEAR · ONLINE"
-    water_alarm_cnt = sum(1 for v in iot_mgr.water_status.values() if v == "ALARM")
-    water_cls = "bad" if water_alarm_cnt > 0 else "ok"
-    water_txt = f"WATER ALARM: {water_alarm_cnt}" if water_alarm_cnt else "WATER: NORMAL"
-    servo_cls = "info" if iot_mgr.servo_status == "UP" else "ok"
-    servo_txt = "DRAWER: OPEN" if iot_mgr.servo_status == "UP" else "DRAWER: LOCK"
+    render_admin_hero()  # ส่วนหัว/สถานะ/แจ้งเตือน อัปเดตสด
 
-    st.markdown(f"""
-    <div class="app-hero">
-      <div>
-        <div class="t">🛠️ KAVE TOWN SHIFT · ADMIN COMMAND DASHBOARD</div>
-        <div class="s">วันที่ {get_now_str("%d/%m/%Y %H:%M")} · ผู้ดูแลระบบ: <b>{esc(get_display_name(st.session_state.username))}</b></div>
-      </div>
-      <div class="badge-row">
-        <span class="status-pill-top {mqtt_cls}">📡 {mqtt_txt}</span>
-        <span class="status-pill-top {servo_cls}">🗄️ {servo_txt}</span>
-        <span class="status-pill-top {water_cls}">💧 {water_txt}</span>
-        <span class="status-pill-top {fire_cls}">🔥 {fire_txt}</span>
-      </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    if pending_reqs_all:
-        st.markdown(
-            f'<div class="req-banner"><div style="font-size:1.5rem;">📥</div><div>'
-            f'<div style="font-weight:700; color:#E0F2FE;">มีคำขอเบิกของรออนุมัติ {len(pending_reqs_all)} รายการ</div>'
-            f'<div style="font-size:0.78rem; color:#BAE6FD;">ไปที่เมนู "2. คลังอุปกรณ์ช่าง & สระว่ายน้ำ -> อนุมัติคำขอเพิ่มอุปกรณ์" เพื่อพิจารณา</div></div></div>',
-            unsafe_allow_html=True
-        )
-
-    system_alert_messages = []
-    if overdue_reqs:
-        system_alert_messages.append(
-            f"มีคำขอ {len(overdue_reqs)} รายการรออนุมัติเกิน {pending_req_alert_hours} ชั่วโมง"
-        )
-    if not iot_mgr.connected:
-        system_alert_messages.append("MQTT Broker ขาดการเชื่อมต่อ")
-    offline_water_nodes = [
-        {"A": "อาคาร A", "B": "อาคาร B", "C": "อาคาร C", "D": "อาคาร D", "UNDERGROUND": "สระว่ายน้ำใต้ดิน"}.get(node, node)
-        for node, online in iot_mgr.water_online.items() if not online
-    ]
-    if offline_water_nodes:
-        system_alert_messages.append("จุดตรวจวัดน้ำออฟไลน์: " + ", ".join(offline_water_nodes))
-    if system_alert_messages:
-        with st.expander(f"🔔 การแจ้งเตือนระบบ ({len(system_alert_messages)})", expanded=True):
-            for alert_message in system_alert_messages:
-                st.warning(alert_message)
-
-    admin_live_refresh(selected_admin_module)  # รีเฟรชหน้าอัตโนมัติเมื่อข้อมูลของหน้านี้เปลี่ยน
+    admin_cache_watch()  # ล้างแคชเมื่อข้อมูลในฐานข้อมูลเปลี่ยน (ไม่วาดอะไร)
 
     # -----------------------------------------------------------------
     # MODULE 1: EXECUTIVE OVERVIEW (Admin Dashboard V2 Glass Grid)
@@ -4490,35 +4685,7 @@ if st.session_state.role == ROLE_ADMIN:
         else:
             soc_disp, pv_disp = "--%", "-- W"
 
-        st.markdown(f"""
-        <div class="kpi-grid">
-          <div class="glass-kpi">
-            <div class="top"><span class="lbl">รายการอุปกรณ์ทั้งหมด</span><span class="ic-badge">🛠️</span></div>
-            <div class="val"><span class="cnt" style="--n:{len(items_df)}"></span></div>
-            <div class="sub">สภาพปกติพร้อมใช้งาน {len(items_df) - abn_cnt} รายการ</div>
-          </div>
-          <div class="glass-kpi">
-            <div class="top"><span class="lbl">ชำรุด / กำลังใช้งาน / หมด</span><span class="ic-badge">⚠️</span></div>
-            <div class="val" style="color:{'#F87171' if abn_cnt else '#34D399'} !important;"><span class="cnt" style="--n:{abn_cnt}"></span></div>
-            <div class="sub">สต็อกเหลือน้อยกว่าเกณฑ์: {low_cnt} รายการ</div>
-          </div>
-          <div class="glass-kpi">
-            <div class="top"><span class="lbl">กำลังถูกยืม / รออนุมัติเบิก</span><span class="ic-badge">📦</span></div>
-            <div class="val"><span class="cnt" style="--n:{borrowed_cnt}"></span> / <span class="cnt" style="--n:{len(pending_reqs_all)}"></span></div>
-            <div class="sub">ยืมอยู่ {borrowed_cnt} รายการ · รออนุมัติ {len(pending_reqs_all)} รายการ</div>
-          </div>
-          <div class="glass-kpi">
-            <div class="top"><span class="lbl">ระบบปั๊มน้ำ (Water Alarm)</span><span class="ic-badge">💧</span></div>
-            <div class="val" style="color:{'#F87171' if water_alarm_cnt else '#34D399'} !important;">{'ALARM ('+str(water_alarm_cnt)+')' if water_alarm_cnt else 'NORMAL'}</div>
-            <div class="sub">ออนไลน์ {sum(1 for v in iot_mgr.water_online.values() if v)}/5 จุดตรวจวัด</div>
-          </div>
-          <div class="glass-kpi">
-            <div class="top"><span class="lbl">ระบบอัคคีภัย & โซลาร์เซลล์</span><span class="ic-badge">☀️</span></div>
-            <div class="val">{('OFFLINE' if not iot_mgr.fire_device_online() else iot_mgr.fire_status)} · {soc_disp}</div>
-            <div class="sub">PV Input: {pv_disp}</div>
-          </div>
-        </div>
-        """, unsafe_allow_html=True)
+        render_overview_kpis(soc_disp, pv_disp)
 
         st.markdown("#### ⚡ แผงควบคุมด่วน (Quick Hardware & System Controls)")
         qa1, qa2, qa3, qa4, qa5 = st.columns(5)
@@ -4552,32 +4719,7 @@ if st.session_state.role == ROLE_ADMIN:
         st.markdown("---")
         col_ov1, col_ov2 = st.columns([1.2, 1])
         with col_ov1:
-            st.markdown("#### 💧 สถานะปั๊มน้ำและจุดตรวจจับน้ำท่วม (5 จุด)")
-            p_cols = st.columns(5)
-            p_labels = [("A", "อาคาร A"), ("B", "อาคาร B"), ("C", "อาคาร C"), ("D", "อาคาร D"), ("UNDERGROUND", "สระว่ายน้ำใต้ดิน")]
-            for idx, (pk, pname) in enumerate(p_labels):
-                st_val = iot_mgr.water_status.get(pk, "NORMAL")
-                on_val = iot_mgr.water_online.get(pk, True)
-                pill_c = "pill-off" if not on_val else ("pill-alarm" if st_val == "ALARM" else "pill-normal")
-                pill_t = "OFFLINE" if not on_val else st_val
-                p_cols[idx].markdown(
-                    f'<div class="iot-card water-status-card"><div class="hd">{pname}</div>'
-                    f'<div class="bd"><span class="pill {pill_c}">{pill_t}</span></div></div>',
-                    unsafe_allow_html=True
-                )
-
-            st.markdown("#### 🔥 สถานะโซนแจ้งเตือนอัคคีภัย (Fire Alarm Zones)")
-            f_cols = st.columns(4)
-            f_labels = [("A", "อาคาร A"), ("B", "อาคาร B"), ("C", "อาคาร C"), ("D", "อาคาร D")]
-            for idx, (fk, fname) in enumerate(f_labels):
-                fst = iot_mgr.fire_zones.get(fk, "NORMAL")
-                fc = "pill-alarm" if fst == "ALERT" else "pill-normal"
-                f_cols[idx].markdown(
-                    f'<div class="iot-card">'
-                    f'<div class="bd"><span class="nm">{fname}</span>'
-                    f'<span class="pill {fc}">{fst}</span></div></div>',
-                    unsafe_allow_html=True
-                )
+            render_overview_iot_cards()
 
         with col_ov2:
             st.markdown("#### 📋 สรุปรายการอุปกรณ์ที่ต้องดูแล")
@@ -5102,35 +5244,12 @@ if st.session_state.role == ROLE_ADMIN:
         st.subheader("🗄️ ระบบควบคุมลิ้นชักอัจฉริยะ (ESP8266 Servo Controller)")
         st.caption(f"เชื่อมโยงกับบอร์ด ESP8266 (Pin D4 / GPIO2) · Command Topic: `{cfg_iot['topic_servo_cmd']}` · Status Topic: `{cfg_iot['topic_servo_status']}`")
 
-        # สถานะที่ใช้แสดงในตู้เซฟ: ถ้าเพิ่งสั่งงานและบอร์ดยังไม่ยืนยัน ให้เล่นอนิเมชั่นไปยังสถานะเป้าหมายก่อน
-        servo_cmd = st.session_state.get("servo_cmd")
-        if servo_cmd and (iot_mgr.servo_status == servo_cmd["target"] or time.time() - servo_cmd["ts"] > 45):
-            st.session_state.pop("servo_cmd", None)
-            servo_cmd = None
-        eff_state = servo_cmd["target"] if servo_cmd else iot_mgr.servo_status
-        prev_state = st.session_state.get("servo_view_prev", eff_state)
-
         s_col1, s_col2 = st.columns([1.5, 1])
         with s_col1:
-            show_html_frame(_vault_html(eff_state, prev_state, bool(servo_cmd)), 580)
+            render_drawer_vault()
 
         with s_col2:
-            is_up = iot_mgr.servo_status == "UP"
-            st.markdown(f"""
-            <div class="glass-kpi" style="padding:1.35rem;">
-              <div class="top"><span class="lbl">CURRENT SERVO POSITION</span><span class="ic-badge">{'🔓' if is_up else '🔒'}</span></div>
-              <div class="val" style="font-size:1.7rem; color:{'#38BDF8' if is_up else '#34D399'} !important;">
-                {'OPEN (เปิด 0°)' if is_up else 'LOCK (ล็อก 180°)'}
-              </div>
-              <div class="sub">อัปเดตสถานะล่าสุด: {iot_mgr.servo_last_update}</div>
-            </div>
-            """, unsafe_allow_html=True)
-
-            if is_up and iot_mgr.servo_open_since:
-                _elapsed = int(time.time() - iot_mgr.servo_open_since)
-                _remain = max(0, SERVO_AUTO_LOCK_SECONDS - _elapsed)
-                st.warning(f"⏱️ ลิ้นชักเปิดค้างมาแล้ว {_elapsed // 60} นาที · จะล็อกอัตโนมัติในอีก {_remain // 60} นาที {_remain % 60} วินาที "
-                           f"(ครบ {SERVO_AUTO_LOCK_SECONDS // 60} นาที) · ตัวเลขอ้างอิงตอนโหลดหน้า รีเฟรชเพื่ออัปเดต")
+            render_drawer_status()
 
             b_up, b_down = st.columns(2)
             if is_drawer_restricted():
@@ -5150,16 +5269,10 @@ if st.session_state.role == ROLE_ADMIN:
                 st.session_state["servo_cmd"] = {"target": "DOWN", "ts": time.time()}
                 done("ส่งคำสั่ง LOCK (หมุนเซอร์โวไปที่ 180°) เรียบร้อยแล้ว!")
 
-            st.caption("💡 กดสั่งงานแล้วตู้เซฟจะเล่นลำดับ เซอร์โวหมุน → ปลดสลัก → ประตูเปิด/ปิด ทันที และขึ้น 'รอบอร์ดยืนยัน' จนกว่า ESP8266 ตอบกลับ (รีเฟรชหน้าเพื่อดูสถานะจริง)")
-
-        st.session_state["servo_view_prev"] = eff_state  # จำสถานะที่แสดงล่าสุด เพื่อเล่นอนิเมชั่นเฉพาะตอนสถานะเปลี่ยน
+            st.caption("💡 กดสั่งงานแล้วตู้เซฟจะเล่นลำดับ เซอร์โวหมุน → ปลดสลัก → ประตูเปิด/ปิด ทันที และขึ้น 'รอบอร์ดยืนยัน' จนกว่า ESP8266 ตอบกลับ (สถานะจริงอัปเดตเองทุก 10 วินาที)")
 
         st.markdown("#### 📜 ประวัติการสั่งงานและสถานะตอบกลับจาก ESP8266")
-        servo_db_logs = list(db.iot_logs.find({"system": "SERVO"}, {"_id": 0}).sort("datetime", -1).limit(50))
-        if servo_db_logs:
-            st.dataframe(pd.DataFrame(servo_db_logs), use_container_width=True, hide_index=True)
-        else:
-            st.info("ยังไม่มีประวัติการสั่งเปิด-ปิดลิ้นชัก")
+        render_servo_logs()
 
     # -----------------------------------------------------------------
     # MODULE 4: WATER LEVEL & PUMP ALARM
@@ -5247,16 +5360,7 @@ if st.session_state.role == ROLE_ADMIN:
 
         f_top1, f_top2 = st.columns([2, 1])
         with f_top1:
-            is_alert = iot_mgr.fire_status == "ALERT"
-            st.markdown(f"""
-            <div class="glass-kpi" style="padding:1.2rem;">
-              <div class="top"><span class="lbl">MAIN FIRE ALARM STATUS</span><span class="ic-badge">🔥</span></div>
-              <div class="val" style="color:{'#F87171' if is_alert else '#34D399'} !important;">
-                {'🚨 FIRE ALERT! ตรวจพบสัญญาณเตือนภัย' if is_alert else '✅ NORMAL (CLEAR) สถานะปกติ'}
-              </div>
-              <div class="sub">ตำแหน่งล่าสุด: <b>{esc(iot_mgr.fire_location)}</b></div>
-            </div>
-            """, unsafe_allow_html=True)
+            render_fire_main_status()
 
         with f_top2:
             st.markdown("#### ⚡ ควบคุมรีเลย์ตู้ไฟ (Remote Reset)")
@@ -5270,26 +5374,7 @@ if st.session_state.role == ROLE_ADMIN:
                 ok_l, info_l = send_line_push("✅ ALARM CLEAR! สถานะปกติ (ทดสอบจากระบบ Admin Portal)")
                 done(f"ส่งข้อความเข้ากลุ่ม LINE แล้ว ({info_l})")
 
-        z_cols = st.columns(4)
-        z_items = [
-            ("A", "อาคาร A (ชั้น 1-8 โซน 1-3)"),
-            ("B", "อาคาร B (ชั้น 1-8 โซน 1-3)"),
-            ("C", "อาคาร C (ชั้น 1-8 โซน 1-3)"),
-            ("D", "อาคาร D (ชั้น 1-8 โซน 1-3)"),
-            ("CLUB", "สโมสร / Pavilion"),
-            ("LIBRARY", "ห้องสมุด (Library)"),
-            ("ST", "บันไดหนีไฟ (A/B/C/D-ST1,2)"),
-            ("UNKNOWN", "ไม่ระบุโซน (Unspecified)"),
-        ]
-        for idx, (zk, zlabel) in enumerate(z_items):
-            zst = iot_mgr.fire_zones.get(zk, "NORMAL")
-            zc = "pill-alarm" if zst == "ALERT" else "pill-normal"
-            z_cols[idx % 4].markdown(
-                f'<div class="iot-card" style="margin-bottom:0.6rem;"><div class="hd">{zk} ZONE</div>'
-                f'<div class="bd"><span class="nm" style="font-size:0.88rem;">{zlabel}</span>'
-                f'<span class="pill {zc}">{zst}</span></div></div>',
-                unsafe_allow_html=True
-            )
+        render_fire_zones()
 
         with st.expander("🧪 จำลองการเกิดเหตุเพลิงไหม้รายโซน (สำหรับทดสอบระบบและแจ้งเตือน LINE OA)"):
             sim_c1, sim_c2, sim_c3 = st.columns([1.2, 1.2, 1])
@@ -5703,63 +5788,15 @@ if st.session_state.role == ROLE_ADMIN:
                     log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
                     st.toast(f"Published to {custom_topic}: {custom_payload}", icon="📡")
                     st.rerun()
-            if iot_mgr.raw_mqtt_feed:
-                st.dataframe(pd.DataFrame(iot_mgr.raw_mqtt_feed), use_container_width=True, hide_index=True)
-            else:
-                st.info("ยังไม่มีข้อความ MQTT เข้ามาในเซสชันนี้")
+            render_mqtt_feed()
 
         with set_tab5:
             st.markdown("#### 📜 ประวัติการแจ้งเตือนการส่งผลตรวจ (ล่าสุด 15 รายการ)")
-            st.caption("ระบบบันทึกผลของแต่ละกะหลังสิ้นสุดช่วงส่งผลตรวจแล้วเท่านั้น (เช่น กะ 1 บันทึกหลัง 10:00 น.) "
-                       "ช่วงของวันนี้ที่ยังไม่ปิดจึงแสดงสถานะสดจากผลตรวจที่ส่งเข้ามา และยังไม่ถูกบันทึก")
-            _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
-                          "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
-                          "checking": "⏳ กำลังตรวจ / ค้าง"}
-            _now_h = get_now_th()
-            _today_h = _now_h.strftime("%Y-%m-%d")
-            _now_hs = _now_h.strftime("%Y-%m-%d %H:%M:%S")
-            _logged = {d.get("key") for d in db.shift_alert_log.find({"date": _today_h}, {"_id": 0, "key": 1})}
-            _live_rows = []
-            # สถานะสดของช่วงวันนี้ที่ยังไม่มีบันทึก (ยังไม่ปิดช่วง หรือรอรอบตรวจถัดไป)
-            for _k, (_lbl, _s_hm, _e_hm) in SHIFT_WINDOWS.items():
-                if f"{_today_h}|{_k}" in _logged:
-                    continue
-                _w_start, _w_end = f"{_today_h} {_s_hm}:00", f"{_today_h} {_e_hm}:59"
-                if _now_hs < _w_start:
-                    _live_st, _live_detail = "🕒 ยังไม่ถึงช่วง", f"เริ่มส่งผลตรวจได้ {_s_hm} น."
-                else:
-                    _insp = list(db.inspections.find({"inspection_date": {"$gte": _w_start, "$lte": _w_end}},
-                                                     {"_id": 0, "inspection_date": 1}).sort("inspection_date", -1).limit(1))
-                    _n = db.inspections.count_documents({"inspection_date": {"$gte": _w_start, "$lte": _w_end}}) if _insp else 0
-                    _closed = _now_hs > _w_end
-                    if _insp:
-                        _live_st = "✅ ส่งผลตรวจแล้ว"
-                        _live_detail = f"{_n} รายการ ล่าสุด {str(_insp[0]['inspection_date'])[11:16]} น."
-                    else:
-                        _live_st = "⏳ ยังไม่มีผลตรวจ"
-                        _live_detail = f"ช่วงส่งผล {_s_hm}-{_e_hm} น."
-                    _live_detail += " · ปิดช่วงแล้ว รอระบบตรวจบันทึก" if _closed else " · ยังไม่ปิดช่วง (ยังไม่บันทึก)"
-                _live_rows.append({"วันที่": _today_h, "กะ": _lbl, "สถานะ": _live_st, "รายละเอียด": _live_detail, "ตรวจเมื่อ": "สด"})
-            _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
-            _hist_rows = [{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS.get(r.get("shift"), (r.get("shift"),))[0],
-                           "สถานะ": _status_th.get(r.get("status"), r.get("status")),
-                           "รายละเอียด": r.get("detail", ""), "ตรวจเมื่อ": r.get("at", "")} for r in _log_rows]
-            if _live_rows or _hist_rows:
-                st.dataframe(pd.DataFrame(list(reversed(_live_rows)) + _hist_rows), hide_index=True, use_container_width=True)
-            else:
-                st.caption("ยังไม่มีประวัติการแจ้งเตือน")
+            render_shift_alert_history()
             st.markdown("---")
             st.markdown("#### 📜 ประวัติการกระทำของผู้ใช้ (Audit Log)")
             st.caption("แสดงผู้กระทำ เวลา รายการ และค่าก่อน/หลัง เฉพาะการกระทำที่บันทึกในรุ่นนี้")
-            audit_rows = list(db.audit_logs.find({}, {"_id": 0}).sort("datetime", -1).limit(500))
-            if audit_rows:
-                audit_df = pd.DataFrame(audit_rows)
-                if "actor" in audit_df.columns:
-                    audit_df["actor"] = audit_df["actor"].map(get_display_name)
-                audit_df = audit_df.rename(columns={"datetime": "เวลา", "actor": "ผู้กระทำ", "role": "บทบาท", "action": "การกระทำ", "target": "รายการ", "before": "ค่าก่อน", "after": "ค่าหลัง", "detail": "รายละเอียด"})
-                st.dataframe(audit_df, use_container_width=True, hide_index=True)
-            else:
-                st.info("ยังไม่มีประวัติการกระทำ")
+            render_audit_log()
 
         with set_tab6:
             st.markdown("#### 🗄️ ส่งออกข้อมูลสำรอง")
