@@ -539,6 +539,8 @@ class CentralIoTManager:
                                   "diag_raw": d.get("raw", ""), "heap": info["heap"], "version": info["version"]})
                     if conn:
                         if conn.get("status") == "OFFLINE":
+                            self.water_online[k] = False  # สถานะล่าสุดที่ทราบก่อนแอปรีสตาร์ท
+                            w["offline_since"] = conn.get("datetime")
                             w["last_offline"] = conn.get("datetime")
                         else:
                             w["last_online"] = conn.get("datetime")
@@ -626,7 +628,7 @@ class CentralIoTManager:
                 sub = topic.split("/")[-1].upper()
                 key = "UNDERGROUND" if "UNDERGROUND" in sub else sub.replace("TRANSFERPUMP", "").strip()
                 if key in self.water_status and msg_up in ["ALARM", "NORMAL"]:
-                    self.set_water_online(key, True, msg)
+                    # ไม่ใช้ข้อความ Alarm/Normal ตัดสินว่าออนไลน์ (อาจเป็นค่า retained ค้างจากก่อนบอร์ดหลุด)
                     with self.lock:
                         prev = self.water_status[key]
                         self.water_status[key] = msg_up
@@ -644,7 +646,11 @@ class CentralIoTManager:
             ]
             for prefix, k in pumps_map:
                 if prefix in msg_up:
-                    self.set_water_online(k, "OFFLINE" not in msg_up, msg)  # เก็บเวลาหลุด/กลับมา
+                    # ออนไลน์/ออฟไลน์ตัดสินจากข้อความ "<บอร์ด> Online" / "<บอร์ด> Offline" (LWT) เท่านั้น
+                    if "OFFLINE" in msg_up:
+                        self.set_water_online(k, False, msg)
+                    elif "ONLINE" in msg_up:
+                        self.set_water_online(k, True, msg)
                     if "OFFLINE" not in msg_up and "ONLINE" not in msg_up:  # Alarm / Normal (flow เดิม)
                         with self.lock:
                             new_st = "NORMAL" if "NORMAL" in msg_up else "ALARM"
@@ -1207,51 +1213,62 @@ def _age_since(dt_str):
     except (TypeError, ValueError):
         return ""
 
-def render_water_diag_section(mgr, pump_meta):
-    """การ์ดสถานะการเชื่อมต่อของบอร์ด Water Alarm: ออนไลน์/ออฟไลน์, หลุดเมื่อไร, สาเหตุล่าสุด, RSSI"""
-    st.markdown("#### 🩺 สถานะการเชื่อมต่อของบอร์ด (Client Diagnostics)")
-    st.caption(f"Topic: `{WATER_DIAG_TOPIC_PREFIX}<บอร์ด>` และ `{WATER_RSSI_TOPIC_PREFIX}<บอร์ด>` (WaterAlarmClient v2.5) · "
-               "บอร์ดส่งสาเหตุได้หลังต่อกลับมาแล้วเท่านั้น ระหว่างออฟไลน์จึงแสดงสาเหตุล่าสุดที่ทราบ")
-    with mgr.lock:
-        snap = {k: dict(v) for k, v in mgr.water_diag.items()}
-        online = dict(mgr.water_online)
-    cols = st.columns(len(pump_meta))
-    for col, (pk, title, _desc) in zip(cols, pump_meta):
-        w = snap.get(pk, {})
-        on = online.get(pk, True)
-        pill = '<span class="pill pill-normal">ONLINE</span>' if on else '<span class="pill pill-off">OFFLINE</span>'
-        rows = []
-        if not on and w.get("offline_since"):
-            rows.append(f'<div class="row"><b>หลุดเมื่อ</b>{esc(w["offline_since"])} '
-                        f'<span class="muted">({esc(_age_since(w["offline_since"]))})</span></div>')
-        elif w.get("last_offline"):
-            rows.append(f'<div class="row"><b>หลุดล่าสุด</b>{esc(w["last_offline"])}</div>')
-        if on and w.get("last_online"):
-            rows.append(f'<div class="row"><b>ต่อกลับเมื่อ</b>{esc(w["last_online"])}</div>')
-        if w.get("cause"):
-            label = "สาเหตุล่าสุดที่ทราบ" if not on else "สาเหตุล่าสุด"
-            got = esc(w.get("cause_at") or "-")
-            if w.get("cause_retained"):
-                got += ' <span class="muted">(ข้อความค้างจาก broker: เวลาที่แอปได้รับ ไม่ใช่เวลาที่บอร์ดส่ง)</span>'
-            extra = " · ".join(x for x in [f"heap {w['heap']}" if w.get("heap") else "", w.get("version") or ""] if x)
-            rows.append(f'<div class="row"><b>{label}</b></div><div class="cause">{esc(w["cause"])}</div>'
-                        f'<div class="row"><b>ได้รับเมื่อ</b>{got}</div>'
-                        + (f'<div class="row muted">{esc(extra)}</div>' if extra else ""))
-        else:
-            rows.append('<div class="row muted">ยังไม่ได้รับข้อมูลสาเหตุจากบอร์ด (ต้องเป็นเฟิร์มแวร์ v2.5)</div>')
-        rssi = w.get("rssi")
-        if rssi is not None:
-            rc = "rssi-good" if rssi >= -67 else ("rssi-ok" if rssi >= -75 else "rssi-bad")
-            rq = "ดี" if rssi >= -67 else ("พอใช้" if rssi >= -75 else ("อ่อน" if rssi >= -85 else "แย่มาก"))
-            stale = " · ค่าล่าสุดก่อนหลุด" if not on else ""
-            rows.append(f'<div class="row"><b>RSSI</b><span class="{rc}">{rssi} dBm ({rq})</span> '
-                        f'<span class="muted">{esc(_age_since(w.get("rssi_at")))}{stale}</span></div>')
-        else:
-            rows.append('<div class="row muted">RSSI: ยังไม่มีข้อมูล</div>')
-        col.markdown(f'<div class="iot-card wdiag-card"><div class="hd"><span>{esc(title)}</span>{pill}</div>'
-                     + "".join(rows) + "</div>", unsafe_allow_html=True)
+def water_diag_rows_html(w, on):
+    """บรรทัดรายละเอียดการเชื่อมต่อของบอร์ด 1 ตัว (หลุดเมื่อไร, สาเหตุล่าสุด, RSSI)"""
+    rows = []
+    if not on and w.get("offline_since"):
+        rows.append(f'<div class="row"><b>หลุดเมื่อ</b>{esc(w["offline_since"])} '
+                    f'<span class="muted">({esc(_age_since(w["offline_since"]))})</span></div>')
+    elif w.get("last_offline"):
+        rows.append(f'<div class="row"><b>หลุดล่าสุด</b>{esc(w["last_offline"])}</div>')
+    if on and w.get("last_online"):
+        rows.append(f'<div class="row"><b>ต่อกลับเมื่อ</b>{esc(w["last_online"])}</div>')
+    if w.get("cause"):
+        label = "สาเหตุล่าสุดที่ทราบ" if not on else "สาเหตุล่าสุด"
+        got = esc(w.get("cause_at") or "-")
+        if w.get("cause_retained"):
+            got += ' <span class="muted">(ข้อความค้างจาก broker: เวลาที่แอปได้รับ ไม่ใช่เวลาที่บอร์ดส่ง)</span>'
+        extra = " · ".join(x for x in [f"heap {w['heap']}" if w.get("heap") else "", w.get("version") or ""] if x)
+        rows.append(f'<div class="row"><b>{label}</b></div><div class="cause">{esc(w["cause"])}</div>'
+                    f'<div class="row"><b>ได้รับเมื่อ</b>{got}</div>'
+                    + (f'<div class="row muted">{esc(extra)}</div>' if extra else ""))
+    else:
+        rows.append('<div class="row muted">ยังไม่ได้รับข้อมูลสาเหตุจากบอร์ด (ต้องเป็นเฟิร์มแวร์ v2.5)</div>')
+    rssi = w.get("rssi")
+    if rssi is not None:
+        rc = "rssi-good" if rssi >= -67 else ("rssi-ok" if rssi >= -75 else "rssi-bad")
+        rq = "ดี" if rssi >= -67 else ("พอใช้" if rssi >= -75 else ("อ่อน" if rssi >= -85 else "แย่มาก"))
+        stale = " · ค่าล่าสุดก่อนหลุด" if not on else ""
+        rows.append(f'<div class="row"><b>RSSI</b><span class="{rc}">{rssi} dBm ({rq})</span> '
+                    f'<span class="muted">{esc(_age_since(w.get("rssi_at")))}{stale}</span></div>')
+    else:
+        rows.append('<div class="row muted">RSSI: ยังไม่มีข้อมูล</div>')
+    return "".join(rows)
 
-    with st.expander("📜 ประวัติสาเหตุการหลุด / ออฟไลน์-ออนไลน์ (100 รายการล่าสุด)"):
+def render_water_pump_cards(mgr, pump_meta):
+    """การ์ดสถานะปั๊ม (NORMAL/ALARM/OFFLINE) คลิกที่การ์ดเพื่อเปิดดูสถานะการเชื่อมต่อของบอร์ด"""
+    with mgr.lock:
+        diag = {k: dict(v) for k, v in mgr.water_diag.items()}
+        online = dict(mgr.water_online)
+        status = dict(mgr.water_status)
+    cols = st.columns(len(pump_meta))
+    for col, (pk, title, desc) in zip(cols, pump_meta):
+        on_val = online.get(pk, True)
+        st_val = status.get(pk, "NORMAL")
+        pill_c = "pill-off" if not on_val else ("pill-alarm" if st_val == "ALARM" else "pill-normal")
+        pill_t = "OFFLINE" if not on_val else st_val
+        col.markdown(
+            f'<details class="iot-card wpump-card"><summary>'
+            f'<div class="hd">{esc(title)}</div>'
+            f'<div class="bd"><span class="nm">{esc(desc)}</span><span class="pill {pill_c}">{pill_t}</span></div>'
+            f'<div class="hint">🩺 คลิกดูสถานะการเชื่อมต่อ</div></summary>'
+            f'<div class="wdiag">{water_diag_rows_html(diag.get(pk, {}), on_val)}</div></details>',
+            unsafe_allow_html=True
+        )
+
+def render_water_diag_history(pump_meta):
+    """ประวัติสาเหตุการหลุด และการเปลี่ยนสถานะออนไลน์/ออฟไลน์จาก iot_logs"""
+    with st.expander("📜 ประวัติสาเหตุการหลุด / ออฟไลน์-ออนไลน์ของบอร์ด (100 รายการล่าสุด)"):
         hist = list(db.iot_logs.find({"system": {"$in": ["WATER_DIAG", "WATER_CONN"]}},
                                      {"_id": 0, "datetime": 1, "system": 1, "location": 1, "status": 1, "raw": 1})
                     .sort("datetime", -1).limit(100))
@@ -2071,13 +2088,17 @@ section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label:has(i
 }
 .iot-card .hd { font-size: 0.71rem; color: var(--muted); text-transform: uppercase; font-weight: 700; margin-bottom: 0.4rem; }
 .water-status-card .hd { font-size: 1rem; line-height: 1.35; color: #E2E8F0; text-transform: none; }
-.wdiag-card .hd { display: flex; justify-content: space-between; align-items: center; gap: .4rem;
-  font-size: .95rem; color: #E2E8F0; text-transform: none; }
-.wdiag-card .row { font-size: .78rem; color: #CBD5E1; margin-top: .38rem; line-height: 1.4; }
-.wdiag-card .row b { color: #94A3B8; font-weight: 600; margin-right: .25rem; }
-.wdiag-card .cause { font-size: .8rem; color: #F1F5F9; background: rgba(15, 23, 42, .35);
+.wpump-card { margin-bottom: .6rem; }
+.wpump-card summary { list-style: none; cursor: pointer; }
+.wpump-card summary::-webkit-details-marker { display: none; }
+.wpump-card .hint { font-size: .7rem; color: #64748B; margin-top: .45rem; }
+.wpump-card[open] .hint { color: #94A3B8; }
+.wpump-card .wdiag { border-top: 1px solid var(--glass-border); margin-top: .55rem; padding-top: .2rem; }
+.wpump-card .row { font-size: .78rem; color: #CBD5E1; margin-top: .38rem; line-height: 1.4; }
+.wpump-card .row b { color: #94A3B8; font-weight: 600; margin-right: .25rem; }
+.wpump-card .cause { font-size: .8rem; color: #F1F5F9; background: rgba(15, 23, 42, .35);
   border: 1px solid var(--glass-border); border-radius: 10px; padding: .45rem .55rem; margin-top: .4rem; }
-.wdiag-card .muted { color: #64748B; font-size: .72rem; }
+.wpump-card .muted { color: #64748B; font-size: .72rem; }
 .rssi-good { color: #34D399 !important; } .rssi-ok { color: #FBBF24 !important; } .rssi-bad { color: #F87171 !important; }
 .iot-card .bd { display: flex; justify-content: space-between; align-items: center; }
 .iot-card .nm { font-size: 0.94rem; font-weight: 700; color: #F8FAFC; }
@@ -5062,7 +5083,6 @@ if st.session_state.role == ROLE_ADMIN:
         st.caption(f"เชื่อมโยงกับ NodeMCU Server & จอ TFT · Topic: `{cfg_iot['topic_water']}`, `Water alarm/status/#` "
                    f"และ `{WATER_DIAG_TOPIC_PREFIX}#` / `{WATER_RSSI_TOPIC_PREFIX}#` พร้อมแจ้งเตือนเข้ากลุ่ม LINE OA")
 
-        p_cols = st.columns(5)
         pump_meta = [
             ("A", "Transferpump A", "อาคาร A ห้องปั๊มน้ำ"),
             ("B", "Transferpump B", "อาคาร B ห้องปั๊มน้ำ"),
@@ -5070,36 +5090,24 @@ if st.session_state.role == ROLE_ADMIN:
             ("D", "Transferpump D", "อาคาร D ห้องปั๊มน้ำ"),
             ("UNDERGROUND", "Pool Ug Pump", "ห้องปั๊มสระว่ายน้ำใต้ดิน"),
         ]
-        for idx, (pk, title, desc) in enumerate(pump_meta):
-            st_val = iot_mgr.water_status.get(pk, "NORMAL")
-            on_val = iot_mgr.water_online.get(pk, True)
-            pill_c = "pill-off" if not on_val else ("pill-alarm" if st_val == "ALARM" else "pill-normal")
-            pill_t = "OFFLINE" if not on_val else st_val
-            p_cols[idx].markdown(
-                f'<div class="iot-card"><div class="hd">{title}</div>'
-                f'<div class="bd"><span class="nm">{desc}</span>'
-                f'<span class="pill {pill_c}">{pill_t}</span></div></div>',
-                unsafe_allow_html=True
-            )
-
-        render_water_diag_section(iot_mgr, pump_meta)
+        render_water_pump_cards(iot_mgr, pump_meta)
 
         w_act1, w_act2, w_act3 = st.columns([1.2, 1.2, 1.6])
-        if w_act1.button("📡 ส่งคำสั่ง CheckClients (ตรวจสอบสถานะออนไลน์)", type="primary", use_container_width=True):
-            iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            done("ส่งคำสั่ง CheckClients ไปยัง MQTT แล้ว")
-
-        with w_act2:
-            sim_pump = st.selectbox("จำลอง/ส่งสถานะปั๊ม", [
+        with w_act1:  # combo เลือกปั๊ม (ซ่อนหัวข้อ ให้อยู่แนวเดียวกับปุ่ม)
+            sim_pump = st.selectbox("จำลอง/ส่งสถานะปั๊ม", label_visibility="collapsed", options=[
                 "TransferpumpA Normal", "TransferpumpA Alarm",
                 "TransferpumpB Normal", "TransferpumpB Alarm",
                 "TransferpumpC Normal", "TransferpumpC Alarm",
                 "TransferpumpD Normal", "TransferpumpD Alarm",
                 "Underground pump Normal", "Underground pump Alarm"
             ])
+        if w_act2.button("📡 ส่งคำสั่ง CheckClients (ตรวจสอบสถานะออนไลน์)", type="primary", use_container_width=True):
+            iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
+            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+            done("ส่งคำสั่ง CheckClients ไปยัง MQTT แล้ว")
+
         if w_act3.button("🚀 ส่งสถานะเข้า MQTT & แจ้งเตือน LINE OA", use_container_width=True):
             iot_mgr.publish(cfg_iot["topic_water"], sim_pump)
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
@@ -5117,6 +5125,8 @@ if st.session_state.role == ROLE_ADMIN:
             }
             ok_l, info_l = send_line_push(line_msg_map.get(sim_pump, sim_pump))
             done(f"ส่ง MQTT '{sim_pump}' แล้ว (LINE Push: {info_l})")
+
+        render_water_diag_history(pump_meta)
 
         st.markdown("---")
         st.markdown("#### 📊 สถิติและประวัติการแจ้งเตือนระดับน้ำ (Water Alarm Incident Analytics)")
