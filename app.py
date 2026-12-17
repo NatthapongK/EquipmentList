@@ -4273,6 +4273,81 @@ def _render_tech_inspection_tab(tech_category_choice):
         else:
             st.info("ไม่มีอุปกรณ์สระว่ายน้ำในระบบ")
 
+# ---------- รีเฟรชหน้าแอดมินอัตโนมัติเมื่อข้อมูลเปลี่ยน ----------
+# Streamlit วาดหน้าใหม่เฉพาะตอนผู้ใช้กดหรือเลือกอะไร ข้อมูลจาก MQTT (เธรดเบื้องหลัง) และข้อมูลที่ผู้ใช้อื่น/งานเบื้องหลัง
+# เขียนลง MongoDB จึงไม่ขึ้นจนกว่าจะสลับเมนู: ใช้ fragment ตรวจ "ลายเซ็นข้อมูล" ทุก ADMIN_LIVE_REFRESH_SEC วินาที
+# แล้วสั่งรันทั้งหน้าใหม่เฉพาะเมื่อข้อมูลเปลี่ยนจริง (ไม่กระพริบเมื่อไม่มีอะไรเปลี่ยน)
+ADMIN_LIVE_REFRESH_SEC = 10
+
+def _iot_signature(mgr, module):
+    """ลายเซ็นสถานะ IoT ในหน่วยความจำ (ไม่ query ฐานข้อมูล) เฉพาะส่วนที่หน้านั้นแสดง"""
+    with mgr.lock:
+        sig = [mgr.connected, mgr.servo_status, mgr.servo_last_update, mgr.fire_status, mgr.fire_location,
+               mgr.fire_dev_state, tuple(sorted(mgr.water_status.items())), tuple(sorted(mgr.water_online.items())),
+               tuple(sorted(mgr.fire_zones.items()))]
+        if module.startswith("💧 5."):  # หน้า Water: สาเหตุการหลุดและ RSSI ของบอร์ด
+            sig.append(tuple((k, w.get("cause_at"), w.get("rssi"), w.get("last_offline"), w.get("last_online"))
+                             for k, w in sorted(mgr.water_diag.items())))
+        if module.startswith("⚙️ 8."):  # แท็บ MQTT Live: ข้อความใหม่
+            sig.append(mgr.raw_mqtt_feed[0]["datetime"] if mgr.raw_mqtt_feed else "")
+    return tuple(sig)
+
+def _db_signature(module):
+    """ลายเซ็นข้อมูลที่ผู้ใช้อื่นหรือ GitHub Actions เขียนลง MongoDB (query ด้วย index ทีละ 1 เอกสาร)"""
+    def last(coll, field, query=None):
+        d = db[coll].find_one(query or {}, {"_id": 0, field: 1}, sort=[(field, -1)])
+        return d.get(field) if d else None
+    sig = (
+        last("inspections", "id"), last("transactions", "id"),
+        db.transactions.count_documents({"status": "กำลังยืม"}),
+        last("requisition_requests", "id"), db.requisition_requests.count_documents({"status": "รออนุมัติ"}),
+        last("defective_items", "id"), db.defective_items.count_documents({"status": "รอดำเนินการ"}),
+        last("shift_alert_log", "at"),
+    )
+    if module.startswith("⚙️ 8."):
+        sig += (last("audit_logs", "datetime"),)
+    return sig
+
+def _clear_shared_caches():
+    refresh_items()
+    clear_tx_cache()
+    clear_req_cache()
+    clear_inspection_cache()
+    get_inspection_count.clear()
+    clear_defect_cache()
+
+def _admin_live_refresh(module):
+    key_iot, key_db = f"_live_iot::{module}", f"_live_db::{module}"
+    try:
+        iot_sig = _iot_signature(iot_mgr, module)
+        db_sig = _db_signature(module)
+    except Exception:
+        return  # ฐานข้อมูลสะดุดชั่วคราว: รอบถัดไปลองใหม่ ไม่ทำให้หน้าเสีย
+    old_iot, old_db = st.session_state.get(key_iot), st.session_state.get(key_db)
+    st.session_state[key_iot], st.session_state[key_db] = iot_sig, db_sig
+    if old_iot is None or old_db is None:
+        return  # รอบแรกของหน้านี้: จำลายเซ็นไว้เฉยๆ
+    if db_sig != old_db:
+        _clear_shared_caches()  # ไม่ให้แคช 15-30 วินาทีบังข้อมูลใหม่
+    if (iot_sig != old_iot or db_sig != old_db) and _in_live_fragment():
+        st.rerun(scope="app")
+
+def _in_live_fragment():
+    return st.session_state.get("_live_fragment_tick", False)
+
+if _fragment is not None and getattr(st, "fragment", None) is not None:
+    @st.fragment(run_every=ADMIN_LIVE_REFRESH_SEC)
+    def admin_live_refresh(module):
+        # รอบที่ fragment รันเอง (ทุก N วินาที) -> ถ้าข้อมูลเปลี่ยน สั่งรันทั้งหน้า
+        st.session_state["_live_fragment_tick"] = True
+        try:
+            _admin_live_refresh(module)
+        finally:
+            st.session_state["_live_fragment_tick"] = False
+else:
+    def admin_live_refresh(module):
+        pass  # Streamlit รุ่นที่ไม่มี st.fragment: ไม่มีรีเฟรชอัตโนมัติ
+
 if st.session_state.role == ROLE_ADMIN:
     ADMIN_NAV_ITEMS = [
         "📊 1. ภาพรวมระบบ (Overview)",
@@ -4398,6 +4473,8 @@ if st.session_state.role == ROLE_ADMIN:
         with st.expander(f"🔔 การแจ้งเตือนระบบ ({len(system_alert_messages)})", expanded=True):
             for alert_message in system_alert_messages:
                 st.warning(alert_message)
+
+    admin_live_refresh(selected_admin_module)  # รีเฟรชหน้าอัตโนมัติเมื่อข้อมูลของหน้านี้เปลี่ยน
 
     # -----------------------------------------------------------------
     # MODULE 1: EXECUTIVE OVERVIEW (Admin Dashboard V2 Glass Grid)
