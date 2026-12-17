@@ -5633,15 +5633,42 @@ if st.session_state.role == ROLE_ADMIN:
 
         with set_tab5:
             st.markdown("#### 📜 ประวัติการแจ้งเตือนการส่งผลตรวจ (ล่าสุด 15 รายการ)")
+            st.caption("ระบบบันทึกผลของแต่ละกะหลังสิ้นสุดช่วงส่งผลตรวจแล้วเท่านั้น (เช่น กะ 1 บันทึกหลัง 10:00 น.) "
+                       "ช่วงของวันนี้ที่ยังไม่ปิดจึงแสดงสถานะสดจากผลตรวจที่ส่งเข้ามา และยังไม่ถูกบันทึก")
+            _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
+                          "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
+                          "checking": "⏳ กำลังตรวจ / ค้าง"}
+            _now_h = get_now_th()
+            _today_h = _now_h.strftime("%Y-%m-%d")
+            _now_hs = _now_h.strftime("%Y-%m-%d %H:%M:%S")
+            _logged = {d.get("key") for d in db.shift_alert_log.find({"date": _today_h}, {"_id": 0, "key": 1})}
+            _live_rows = []
+            # สถานะสดของช่วงวันนี้ที่ยังไม่มีบันทึก (ยังไม่ปิดช่วง หรือรอรอบตรวจถัดไป)
+            for _k, (_lbl, _s_hm, _e_hm) in SHIFT_WINDOWS.items():
+                if f"{_today_h}|{_k}" in _logged:
+                    continue
+                _w_start, _w_end = f"{_today_h} {_s_hm}:00", f"{_today_h} {_e_hm}:59"
+                if _now_hs < _w_start:
+                    _live_st, _live_detail = "🕒 ยังไม่ถึงช่วง", f"เริ่มส่งผลตรวจได้ {_s_hm} น."
+                else:
+                    _insp = list(db.inspections.find({"inspection_date": {"$gte": _w_start, "$lte": _w_end}},
+                                                     {"_id": 0, "inspection_date": 1}).sort("inspection_date", -1).limit(1))
+                    _n = db.inspections.count_documents({"inspection_date": {"$gte": _w_start, "$lte": _w_end}}) if _insp else 0
+                    _closed = _now_hs > _w_end
+                    if _insp:
+                        _live_st = "✅ ส่งผลตรวจแล้ว"
+                        _live_detail = f"{_n} รายการ ล่าสุด {str(_insp[0]['inspection_date'])[11:16]} น."
+                    else:
+                        _live_st = "⏳ ยังไม่มีผลตรวจ"
+                        _live_detail = f"ช่วงส่งผล {_s_hm}-{_e_hm} น."
+                    _live_detail += " · ปิดช่วงแล้ว รอระบบตรวจบันทึก" if _closed else " · ยังไม่ปิดช่วง (ยังไม่บันทึก)"
+                _live_rows.append({"วันที่": _today_h, "กะ": _lbl, "สถานะ": _live_st, "รายละเอียด": _live_detail, "ตรวจเมื่อ": "สด"})
             _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
-            if _log_rows:
-                _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
-                              "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
-                              "checking": "⏳ กำลังตรวจ / ค้าง"}
-                st.dataframe(pd.DataFrame([{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS[r["shift"]][0],
-                                            "สถานะ": _status_th.get(r.get("status"), r.get("status")),
-                                            "รายละเอียด": r.get("detail", "")} for r in _log_rows]),
-                             hide_index=True, use_container_width=True)
+            _hist_rows = [{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS.get(r.get("shift"), (r.get("shift"),))[0],
+                           "สถานะ": _status_th.get(r.get("status"), r.get("status")),
+                           "รายละเอียด": r.get("detail", ""), "ตรวจเมื่อ": r.get("at", "")} for r in _log_rows]
+            if _live_rows or _hist_rows:
+                st.dataframe(pd.DataFrame(list(reversed(_live_rows)) + _hist_rows), hide_index=True, use_container_width=True)
             else:
                 st.caption("ยังไม่มีประวัติการแจ้งเตือน")
             st.markdown("---")
