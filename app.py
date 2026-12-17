@@ -1274,12 +1274,21 @@ def render_water_diag_history(pump_meta):
                     .sort("datetime", -1).limit(100))
         if hist:
             names = {pk: title for pk, title, _ in pump_meta}
-            st.dataframe(pd.DataFrame([{
+            hist_df = pd.DataFrame([{
                 "เวลา (แอปได้รับ)": h.get("datetime"), "บอร์ด": names.get(h.get("location"), h.get("location")),
-                "ประเภท": "สาเหตุ" if h.get("system") == "WATER_DIAG" else "สถานะ",
                 "สถานะ/หมวดสาเหตุ": h.get("status"),
+                "ประเภท": "สาเหตุ" if h.get("system") == "WATER_DIAG" else "สถานะ",
                 "รายละเอียด": h.get("raw") if h.get("system") == "WATER_DIAG" else "",
-            } for h in hist]), hide_index=True, use_container_width=True)
+            } for h in hist])
+            # 4 คอลัมน์แรกกะทัดรัด คอลัมน์รายละเอียดกว้างพอให้ข้อความ diag ยาวอยู่บรรทัดเดียว
+            widths = {"เวลา (แอปได้รับ)": 150, "บอร์ด": 125, "สถานะ/หมวดสาเหตุ": 150, "ประเภท": 75, "รายละเอียด": 820}
+            try:
+                st.dataframe(hist_df, hide_index=True, use_container_width=True,
+                             column_config={c: st.column_config.TextColumn(c, width=w) for c, w in widths.items()})
+            except Exception:
+                # Streamlit รุ่นเก่ารับเฉพาะ small/medium/large
+                st.dataframe(hist_df, hide_index=True, use_container_width=True, column_config={
+                    c: st.column_config.TextColumn(c, width="large" if c == "รายละเอียด" else "small") for c in widths})
         else:
             st.info("ยังไม่มีประวัติ")
 
@@ -5133,6 +5142,8 @@ if st.session_state.role == ROLE_ADMIN:
         water_logs = list(db.iot_logs.find({"system": "WATER"}, {"_id": 0, "datetime": 1, "location": 1, "status": 1}).sort("datetime", -1).limit(5000))
         w_df = pd.DataFrame(water_logs)
 
+        render_alarm_dashboard("water", w_df)
+
         with st.expander("📂 นำเข้าไฟล์ `log.csv` จากการ์ด SD ของบอร์ด ESP32-TFT"):
             up_w_csv = st.file_uploader("เลือกไฟล์ log.csv (คอลัมน์ DateTime, Location, Status)", type=["csv"], key="up_water_csv")
             if up_w_csv is not None and st.button("📥 บันทึกข้อมูลจาก log.csv ลงฐานข้อมูล", key="btn_imp_w"):
@@ -5149,8 +5160,6 @@ if st.session_state.role == ROLE_ADMIN:
                 if ins:
                     db.iot_logs.insert_many(ins)
                 done(f"นำเข้าข้อมูลประวัติระดับน้ำ {len(ins)} รายการสำเร็จ!")
-
-        render_alarm_dashboard("water", w_df)
 
     # -----------------------------------------------------------------
     # MODULE 5: FIRE ALARM & RELAY RESET
@@ -5321,17 +5330,17 @@ if st.session_state.role == ROLE_ADMIN:
             render_solar_dashboard(solar_df)
 
     # -----------------------------------------------------------------
-    # MODULE 7: SYSTEM SETTINGS, IOT CREDENTIALS & TECH ACCOUNTS
+    # MODULE 8: SYSTEM SETTINGS, IOT CREDENTIALS & TECH ACCOUNTS
     # -----------------------------------------------------------------
     elif selected_admin_module.startswith("⚙️ 8."):
         st.subheader("⚙️ ตั้งค่าระบบ, เครือข่ายฮาร์ดแวร์ IoT และบัญชีช่าง")
         set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6 = st.tabs([
-            "🔧 7.1 เกณฑ์แจ้งเตือน & โควต้าตรวจประจำวัน",
-            "👷 7.2 จัดการบัญชีช่าง",
-            "📡 7.3 ตั้งค่า IoT",
-            "🖥️ 7.4 MQTT Live",
-            "📜 7.5 Audit Log",
-            "🗄️ 7.6 สำรอง/กู้คืนข้อมูล"
+            "🔧 8.1 เกณฑ์แจ้งเตือน & โควต้าตรวจประจำวัน",
+            "👷 8.2 จัดการบัญชีช่าง",
+            "📡 8.3 ตั้งค่า IoT",
+            "🖥️ 8.4 MQTT Live",
+            "📜 8.5 History Log",
+            "🗄️ 8.6 สำรอง/กู้คืนข้อมูล"
         ])
 
         with set_tab1:
@@ -5511,95 +5520,83 @@ if st.session_state.role == ROLE_ADMIN:
                             get_tech_users_df.clear()
                             done(f"นำเข้าสำเร็จ! เพิ่มใหม่ {success_count} บัญชี (ซ้ำ {dup_count} บัญชี)")
 
-        st.markdown("---")
-        st.markdown("#### 📅 ตารางกะช่าง & วันหยุดประจำสัปดาห์")
-        st.caption("ตั้งกะได้ทุกเมื่อ ค่าที่บันทึกจะมีผลตั้งแต่วันที่เลือก (ค่าเริ่มต้น = วันที่ 1 ของเดือนหน้า) ประวัติเดิมถูกเก็บไว้ให้ตรวจย้อนหลังได้")
-        _now_th = get_now_th()
-        _next_month_first = (_now_th.replace(day=28) + timedelta(days=4)).replace(day=1).date()
-        roster_eff = st.date_input("วันที่เริ่มใช้ตารางนี้", value=_next_month_first, key="roster_eff_date")
-        roster_eff_s = roster_eff.strftime("%Y-%m-%d")
-        if roster_eff_s < _now_th.strftime("%Y-%m-%d"):
-            st.error("วันที่เริ่มใช้ต้องเป็นวันนี้หรืออนาคต")
-        tech_roster_df = get_tech_users_df()
-        if tech_roster_df.empty:
-            st.info("ยังไม่มีบัญชีช่าง กรุณาเพิ่มบัญชีช่างก่อนตั้งกะ")
-        else:
-            cur_roster = get_roster_on(_now_th.strftime("%Y-%m-%d"))
-            shift_labels = {"": "ไม่กำหนดกะ"}
-            shift_labels.update({k: f"{v[0]} {v[1]}-{v[2]} น." for k, v in SHIFT_WINDOWS.items()})
-            off_labels = {"": "ไม่มีวันหยุดประจำ"}
-            off_labels.update({str(i): WEEKDAY_TH[i] for i in range(7)})
-            rows = []
-            for _, tr in tech_roster_df.sort_values("username").iterrows():
-                u = tr["username"]
-                cr = cur_roster.get(u, {"shift": "", "off": None})
-                rows.append({
-                    "Username": u,
-                    "กะ": shift_labels[cr["shift"]],
-                    "วันหยุดประจำสัปดาห์": off_labels["" if cr["off"] is None else str(cr["off"])],
-                    "ชื่อช่างในกลุ่มไลน์": str(tr.get("line_name", "") or ""),
-                    "LINE userId (ไม่บังคับ)": str(tr.get("line_user_id", "") or ""),
-                })
-            roster_edit = st.data_editor(
-                pd.DataFrame(rows), hide_index=True, use_container_width=True, key="roster_editor_v1",
-                disabled=["Username"],
-                column_config={
-                    "กะ": st.column_config.SelectboxColumn("กะ", options=list(shift_labels.values()), required=True),
-                    "วันหยุดประจำสัปดาห์": st.column_config.SelectboxColumn("วันหยุดประจำสัปดาห์", options=list(off_labels.values()), required=True),
-                    "ชื่อช่างในกลุ่มไลน์": st.column_config.TextColumn("ชื่อช่างในกลุ่มไลน์", help="ชื่อที่ใช้แท็กในข้อความแจ้งเตือน"),
-                    "LINE userId (ไม่บังคับ)": st.column_config.TextColumn("LINE userId (ไม่บังคับ)", help="userId ของช่าง ใช้ส่งข้อความส่วนตัวถึงช่าง (ช่างต้องเป็นเพื่อนกับ OA) ดูได้จาก webhook.site หลังพิมพ์ในกลุ่ม"),
-                },
-            )
-            if st.button("💾 บันทึกตารางกะและวันหยุด", type="primary", key="save_roster", disabled=roster_eff_s < _now_th.strftime("%Y-%m-%d")):
-                inv_shift = {v: k for k, v in shift_labels.items()}
-                inv_off = {v: k for k, v in off_labels.items()}
-                changed = 0
-                for _, er in roster_edit.iterrows():
-                    u = er["Username"]
-                    new_shift = inv_shift.get(er["กะ"], "")
-                    off_raw = inv_off.get(er["วันหยุดประจำสัปดาห์"], "")
-                    new_off = None if off_raw == "" else int(off_raw)
-                    cr = cur_roster.get(u, {"shift": "", "off": None})
-                    if new_shift != cr["shift"] or new_off != cr["off"]:
-                        db.tech_roster.insert_one({"username": u, "shift": new_shift, "off_weekday": new_off,
-                                                   "effective_from": roster_eff_s, "set_at": get_now_str()})
-                        changed += 1
-                    db.tech_users.update_one({"username": u}, {"$set": {
-                        "line_name": str(er["ชื่อช่างในกลุ่มไลน์"]).strip(),
-                        "line_user_id": str(er["LINE userId (ไม่บังคับ)"]).strip()}})
-                get_tech_users_df.clear()
-                log_audit("TECH_ROSTER_UPDATE", "tech_roster", detail=f"effective {roster_eff_s}, changed {changed} rows")
-                done(f"บันทึกแล้ว: เปลี่ยนกะ/วันหยุด {changed} รายการ มีผลตั้งแต่ {roster_eff_s}")
-
-            st.markdown("**🧪 ทดสอบการแจ้งเตือนช่าง**")
-            test_shift = st.selectbox("เลือกกะที่จะทดสอบ", list(SHIFT_WINDOWS.keys()), key="roster_test_shift",
-                                      format_func=lambda k: SHIFT_WINDOWS[k][0])
-            if st.button("📣 ส่งข้อความทดสอบถึงกลุ่มและช่างกะนี้", key="roster_test_btn"):
-                tg = on_duty_techs(test_shift, _now_th.strftime("%Y-%m-%d"), _now_th.weekday())
-                if not tg:
-                    st.warning("ไม่มีช่างในกะนี้วันนี้ (หรือหยุดประจำสัปดาห์)")
-                else:
-                    _c = get_iot_config()
-                    _st, _sum = notify_shift_alert(SHIFT_WINDOWS[test_shift][0], SHIFT_WINDOWS[test_shift][1],
-                                                   SHIFT_WINDOWS[test_shift][2], _now_th.strftime("%Y-%m-%d"), tg,
-                                                   _c["line_token"], _c["line_group_id"], title="🧪 ทดสอบระบบแจ้งเตือน")
-                    if _st == "alerted":
-                        st.success(f"ส่งทดสอบแล้ว · {_sum}")
-                    else:
-                        st.error(f"ส่งไม่สำเร็จ · {_sum}")
-
-            st.markdown("**📜 ประวัติการแจ้งเตือนการส่งผลตรวจ (ล่าสุด 15 รายการ)**")
-            _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
-            if _log_rows:
-                _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
-                              "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
-                              "checking": "⏳ กำลังตรวจ / ค้าง"}
-                st.dataframe(pd.DataFrame([{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS[r["shift"]][0],
-                                            "สถานะ": _status_th.get(r.get("status"), r.get("status")),
-                                            "รายละเอียด": r.get("detail", "")} for r in _log_rows]),
-                             hide_index=True, use_container_width=True)
+        with set_tab2:  # ตารางกะอยู่ใต้แท็บ 8.2 จัดการบัญชีช่างเท่านั้น
+            st.markdown("---")
+            st.markdown("#### 📅 ตารางกะช่าง & วันหยุดประจำสัปดาห์")
+            st.caption("ตั้งกะได้ทุกเมื่อ ค่าที่บันทึกจะมีผลตั้งแต่วันที่เลือก (ค่าเริ่มต้น = วันที่ 1 ของเดือนหน้า) ประวัติเดิมถูกเก็บไว้ให้ตรวจย้อนหลังได้")
+            _now_th = get_now_th()
+            _next_month_first = (_now_th.replace(day=28) + timedelta(days=4)).replace(day=1).date()
+            roster_eff = st.date_input("วันที่เริ่มใช้ตารางนี้", value=_next_month_first, key="roster_eff_date")
+            roster_eff_s = roster_eff.strftime("%Y-%m-%d")
+            if roster_eff_s < _now_th.strftime("%Y-%m-%d"):
+                st.error("วันที่เริ่มใช้ต้องเป็นวันนี้หรืออนาคต")
+            tech_roster_df = get_tech_users_df()
+            if tech_roster_df.empty:
+                st.info("ยังไม่มีบัญชีช่าง กรุณาเพิ่มบัญชีช่างก่อนตั้งกะ")
             else:
-                st.caption("ยังไม่มีประวัติการแจ้งเตือน")
+                cur_roster = get_roster_on(_now_th.strftime("%Y-%m-%d"))
+                shift_labels = {"": "ไม่กำหนดกะ"}
+                shift_labels.update({k: f"{v[0]} {v[1]}-{v[2]} น." for k, v in SHIFT_WINDOWS.items()})
+                off_labels = {"": "ไม่มีวันหยุดประจำ"}
+                off_labels.update({str(i): WEEKDAY_TH[i] for i in range(7)})
+                rows = []
+                for _, tr in tech_roster_df.sort_values("username").iterrows():
+                    u = tr["username"]
+                    cr = cur_roster.get(u, {"shift": "", "off": None})
+                    rows.append({
+                        "Username": u,
+                        "กะ": shift_labels[cr["shift"]],
+                        "วันหยุดประจำสัปดาห์": off_labels["" if cr["off"] is None else str(cr["off"])],
+                        "ชื่อช่างในกลุ่มไลน์": str(tr.get("line_name", "") or ""),
+                        "LINE userId (ไม่บังคับ)": str(tr.get("line_user_id", "") or ""),
+                    })
+                roster_edit = st.data_editor(
+                    pd.DataFrame(rows), hide_index=True, use_container_width=True, key="roster_editor_v1",
+                    disabled=["Username"],
+                    column_config={
+                        "กะ": st.column_config.SelectboxColumn("กะ", options=list(shift_labels.values()), required=True),
+                        "วันหยุดประจำสัปดาห์": st.column_config.SelectboxColumn("วันหยุดประจำสัปดาห์", options=list(off_labels.values()), required=True),
+                        "ชื่อช่างในกลุ่มไลน์": st.column_config.TextColumn("ชื่อช่างในกลุ่มไลน์", help="ชื่อที่ใช้แท็กในข้อความแจ้งเตือน"),
+                        "LINE userId (ไม่บังคับ)": st.column_config.TextColumn("LINE userId (ไม่บังคับ)", help="userId ของช่าง ใช้ส่งข้อความส่วนตัวถึงช่าง (ช่างต้องเป็นเพื่อนกับ OA) ดูได้จาก webhook.site หลังพิมพ์ในกลุ่ม"),
+                    },
+                )
+                if st.button("💾 บันทึกตารางกะและวันหยุด", type="primary", key="save_roster", disabled=roster_eff_s < _now_th.strftime("%Y-%m-%d")):
+                    inv_shift = {v: k for k, v in shift_labels.items()}
+                    inv_off = {v: k for k, v in off_labels.items()}
+                    changed = 0
+                    for _, er in roster_edit.iterrows():
+                        u = er["Username"]
+                        new_shift = inv_shift.get(er["กะ"], "")
+                        off_raw = inv_off.get(er["วันหยุดประจำสัปดาห์"], "")
+                        new_off = None if off_raw == "" else int(off_raw)
+                        cr = cur_roster.get(u, {"shift": "", "off": None})
+                        if new_shift != cr["shift"] or new_off != cr["off"]:
+                            db.tech_roster.insert_one({"username": u, "shift": new_shift, "off_weekday": new_off,
+                                                       "effective_from": roster_eff_s, "set_at": get_now_str()})
+                            changed += 1
+                        db.tech_users.update_one({"username": u}, {"$set": {
+                            "line_name": str(er["ชื่อช่างในกลุ่มไลน์"]).strip(),
+                            "line_user_id": str(er["LINE userId (ไม่บังคับ)"]).strip()}})
+                    get_tech_users_df.clear()
+                    log_audit("TECH_ROSTER_UPDATE", "tech_roster", detail=f"effective {roster_eff_s}, changed {changed} rows")
+                    done(f"บันทึกแล้ว: เปลี่ยนกะ/วันหยุด {changed} รายการ มีผลตั้งแต่ {roster_eff_s}")
+
+                st.markdown("**🧪 ทดสอบการแจ้งเตือนช่าง**")
+                test_shift = st.selectbox("เลือกกะที่จะทดสอบ", list(SHIFT_WINDOWS.keys()), key="roster_test_shift",
+                                          format_func=lambda k: SHIFT_WINDOWS[k][0])
+                if st.button("📣 ส่งข้อความทดสอบถึงกลุ่มและช่างกะนี้", key="roster_test_btn"):
+                    tg = on_duty_techs(test_shift, _now_th.strftime("%Y-%m-%d"), _now_th.weekday())
+                    if not tg:
+                        st.warning("ไม่มีช่างในกะนี้วันนี้ (หรือหยุดประจำสัปดาห์)")
+                    else:
+                        _c = get_iot_config()
+                        _st, _sum = notify_shift_alert(SHIFT_WINDOWS[test_shift][0], SHIFT_WINDOWS[test_shift][1],
+                                                       SHIFT_WINDOWS[test_shift][2], _now_th.strftime("%Y-%m-%d"), tg,
+                                                       _c["line_token"], _c["line_group_id"], title="🧪 ทดสอบระบบแจ้งเตือน")
+                        if _st == "alerted":
+                            st.success(f"ส่งทดสอบแล้ว · {_sum}")
+                        else:
+                            st.error(f"ส่งไม่สำเร็จ · {_sum}")
 
         with set_tab3:
             st.markdown("#### 📡 ตั้งค่าการเชื่อมต่อ HiveMQ Cloud และ LINE OA")
@@ -5635,6 +5632,19 @@ if st.session_state.role == ROLE_ADMIN:
                 st.info("ยังไม่มีข้อความ MQTT เข้ามาในเซสชันนี้")
 
         with set_tab5:
+            st.markdown("#### 📜 ประวัติการแจ้งเตือนการส่งผลตรวจ (ล่าสุด 15 รายการ)")
+            _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
+            if _log_rows:
+                _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
+                              "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
+                              "checking": "⏳ กำลังตรวจ / ค้าง"}
+                st.dataframe(pd.DataFrame([{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS[r["shift"]][0],
+                                            "สถานะ": _status_th.get(r.get("status"), r.get("status")),
+                                            "รายละเอียด": r.get("detail", "")} for r in _log_rows]),
+                             hide_index=True, use_container_width=True)
+            else:
+                st.caption("ยังไม่มีประวัติการแจ้งเตือน")
+            st.markdown("---")
             st.markdown("#### 📜 ประวัติการกระทำของผู้ใช้ (Audit Log)")
             st.caption("แสดงผู้กระทำ เวลา รายการ และค่าก่อน/หลัง เฉพาะการกระทำที่บันทึกในรุ่นนี้")
             audit_rows = list(db.audit_logs.find({}, {"_id": 0}).sort("datetime", -1).limit(500))
