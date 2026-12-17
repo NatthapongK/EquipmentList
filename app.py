@@ -4665,6 +4665,23 @@ if st.session_state.role == ROLE_ADMIN:
                 perform_logout(st.session_state.get("token"))
                 st.rerun()
 
+    # ปิดเอฟเฟกต์ "stale" ของ Streamlit เฉพาะหน้าแอดมิน: ระหว่าง fragment อัปเดตทุก 10 วินาที
+    # Streamlit จะทำให้ส่วนนั้นจางลง/เปลี่ยนสีขอบ และไฟ Running กะพริบ → ดูเหมือนหน้ากระพริบ
+    # ทั้งที่ข้อมูลไม่เปลี่ยน (HTML ที่ส่งซ้ำเหมือนเดิม React ไม่วาด DOM ใหม่อยู่แล้ว)
+    st.markdown("""
+    <style>
+    [data-testid="stElementContainer"], [data-testid="stElementContainer"][data-stale="true"],
+    [data-testid="stExpander"] details, [data-testid="stExpander"] summary,
+    [data-testid="stExpander"] summary > div, [data-testid="stVerticalBlock"],
+    [data-testid="stHorizontalBlock"], [data-testid="stColumn"] {
+        opacity: 1 !important; transition: none !important;
+    }
+    /* กรอบ expander: Streamlit เปลี่ยนเป็นสีจางระหว่างอัปเดต → ล็อกเป็นสีปกติของธีม */
+    [data-testid="stExpander"] details { border-color: rgb(220, 216, 212) !important; }
+    [data-testid="stStatusWidget"] { visibility: hidden !important; }
+    </style>
+    """, unsafe_allow_html=True)
+
     # Admin Top Hero Banner
     cfg_iot = get_iot_config()
     render_admin_hero()  # ส่วนหัว/สถานะ/แจ้งเตือน อัปเดตสด
