@@ -539,6 +539,8 @@ class CentralIoTManager:
                                   "diag_raw": d.get("raw", ""), "heap": info["heap"], "version": info["version"]})
                     if conn:
                         if conn.get("status") == "OFFLINE":
+                            self.water_online[k] = False  # สถานะล่าสุดที่ทราบก่อนแอปรีสตาร์ท
+                            w["offline_since"] = conn.get("datetime")
                             w["last_offline"] = conn.get("datetime")
                         else:
                             w["last_online"] = conn.get("datetime")
@@ -626,7 +628,7 @@ class CentralIoTManager:
                 sub = topic.split("/")[-1].upper()
                 key = "UNDERGROUND" if "UNDERGROUND" in sub else sub.replace("TRANSFERPUMP", "").strip()
                 if key in self.water_status and msg_up in ["ALARM", "NORMAL"]:
-                    self.set_water_online(key, True, msg)
+                    # ไม่ใช้ข้อความ Alarm/Normal ตัดสินว่าออนไลน์ (อาจเป็นค่า retained ค้างจากก่อนบอร์ดหลุด)
                     with self.lock:
                         prev = self.water_status[key]
                         self.water_status[key] = msg_up
@@ -644,7 +646,11 @@ class CentralIoTManager:
             ]
             for prefix, k in pumps_map:
                 if prefix in msg_up:
-                    self.set_water_online(k, "OFFLINE" not in msg_up, msg)  # เก็บเวลาหลุด/กลับมา
+                    # ออนไลน์/ออฟไลน์ตัดสินจากข้อความ "<บอร์ด> Online" / "<บอร์ด> Offline" (LWT) เท่านั้น
+                    if "OFFLINE" in msg_up:
+                        self.set_water_online(k, False, msg)
+                    elif "ONLINE" in msg_up:
+                        self.set_water_online(k, True, msg)
                     if "OFFLINE" not in msg_up and "ONLINE" not in msg_up:  # Alarm / Normal (flow เดิม)
                         with self.lock:
                             new_st = "NORMAL" if "NORMAL" in msg_up else "ALARM"
@@ -5084,39 +5090,13 @@ if st.session_state.role == ROLE_ADMIN:
 
         render_water_diag_section(iot_mgr, pump_meta)
 
-        w_act1, w_act2, w_act3 = st.columns([1.2, 1.2, 1.6])
+        w_act1, _w_gap = st.columns([1.2, 2.8])
         if w_act1.button("📡 ส่งคำสั่ง CheckClients (ตรวจสอบสถานะออนไลน์)", type="primary", use_container_width=True):
             iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
             iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
             log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
             done("ส่งคำสั่ง CheckClients ไปยัง MQTT แล้ว")
-
-        with w_act2:
-            sim_pump = st.selectbox("จำลอง/ส่งสถานะปั๊ม", [
-                "TransferpumpA Normal", "TransferpumpA Alarm",
-                "TransferpumpB Normal", "TransferpumpB Alarm",
-                "TransferpumpC Normal", "TransferpumpC Alarm",
-                "TransferpumpD Normal", "TransferpumpD Alarm",
-                "Underground pump Normal", "Underground pump Alarm"
-            ])
-        if w_act3.button("🚀 ส่งสถานะเข้า MQTT & แจ้งเตือน LINE OA", use_container_width=True):
-            iot_mgr.publish(cfg_iot["topic_water"], sim_pump)
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            line_msg_map = {
-                "TransferpumpA Alarm": "Flood Alert⚠️ : อาคารA ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpA Normal": "อาคารA ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "TransferpumpB Alarm": "Flood Alert⚠️ : อาคารB ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpB Normal": "อาคารB ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "TransferpumpC Alarm": "Flood Alert⚠️ : อาคารC ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpC Normal": "อาคารC ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "TransferpumpD Alarm": "Flood Alert⚠️ : อาคารD ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpD Normal": "อาคารD ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "Underground pump Alarm": "Flood Alert⚠️ : ห้องปั้มสระว่ายน้ำใต้ดินผิดปกติ❌",
-                "Underground pump Normal": "ห้องปั้มสระว่ายน้ำใต้ดิน สถานะ : ปกติ✅",
-            }
-            ok_l, info_l = send_line_push(line_msg_map.get(sim_pump, sim_pump))
-            done(f"ส่ง MQTT '{sim_pump}' แล้ว (LINE Push: {info_l})")
 
         st.markdown("---")
         st.markdown("#### 📊 สถิติและประวัติการแจ้งเตือนระดับน้ำ (Water Alarm Incident Analytics)")
