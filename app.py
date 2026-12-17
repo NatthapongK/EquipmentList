@@ -15,6 +15,7 @@ import json
 import hashlib
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageOps
 from bson import json_util
 
@@ -261,6 +262,8 @@ def log_audit(action, target, before=None, after=None, detail=""):
             "after": after,
             "detail": str(detail)[:500],
         })
+        if "get_audit_rows" in globals():
+            get_audit_rows.clear()  # ตาราง Audit log (8.5) เห็นรายการใหม่ทันที
     except Exception:
         # Audit failures should be visible in server logs without breaking the user action.
         import logging
@@ -1008,7 +1011,50 @@ def get_recent_reductions(inspections, days=7):
 def get_recent_reductions_cached(days=7):
     return get_recent_reductions(get_inspections_list(), days=days)
 
+@st.cache_data(ttl=8, show_spinner=False)
+def _shift_alert_rows():
+    """แถวตาราง 8.5 (สถานะสดของวันนี้ + บันทึก 15 รายการล่าสุด) แคชร่วมทุกเซสชัน 8 วินาที
+    เดิมทุกแท็บที่เปิดอยู่ยิงหลาย query ทุก 10 วินาที; ล้างแคชทันทีเมื่อมีผลตรวจใหม่ (clear_inspection_cache)"""
+    _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
+                  "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
+                  "checking": "⏳ กำลังตรวจ / ค้าง"}
+    _now_h = get_now_th()
+    _today_h = _now_h.strftime("%Y-%m-%d")
+    _now_hs = _now_h.strftime("%Y-%m-%d %H:%M:%S")
+    _logged = {d.get("key") for d in db.shift_alert_log.find({"date": _today_h}, {"_id": 0, "key": 1})}
+    _live_rows = []
+    # สถานะสดของช่วงวันนี้ที่ยังไม่มีบันทึก (ยังไม่ปิดช่วง หรือรอรอบตรวจถัดไป)
+    for _k, (_lbl, _s_hm, _e_hm) in SHIFT_WINDOWS.items():
+        if f"{_today_h}|{_k}" in _logged:
+            continue
+        _w_start, _w_end = f"{_today_h} {_s_hm}:00", f"{_today_h} {_e_hm}:59"
+        if _now_hs < _w_start:
+            _live_st, _live_detail = "🕒 ยังไม่ถึงช่วง", f"เริ่มส่งผลตรวจได้ {_s_hm} น."
+        else:
+            _insp = list(db.inspections.find({"inspection_date": {"$gte": _w_start, "$lte": _w_end}},
+                                             {"_id": 0, "inspection_date": 1}).sort("inspection_date", -1).limit(1))
+            _n = db.inspections.count_documents({"inspection_date": {"$gte": _w_start, "$lte": _w_end}}) if _insp else 0
+            _closed = _now_hs > _w_end
+            if _insp:
+                _live_st = "✅ ส่งผลตรวจแล้ว"
+                _live_detail = f"{_n} รายการ ล่าสุด {str(_insp[0]['inspection_date'])[11:16]} น."
+            else:
+                _live_st = "⏳ ยังไม่มีผลตรวจ"
+                _live_detail = f"ช่วงส่งผล {_s_hm}-{_e_hm} น."
+            _live_detail += " · ปิดช่วงแล้ว รอระบบตรวจบันทึก" if _closed else " · ยังไม่ปิดช่วง (ยังไม่บันทึก)"
+        _live_rows.append({"วันที่": _today_h, "กะ": _lbl, "สถานะ": _live_st, "รายละเอียด": _live_detail, "ตรวจเมื่อ": "สด"})
+    _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
+    _hist_rows = [{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS.get(r.get("shift"), (r.get("shift"),))[0],
+                   "สถานะ": _status_th.get(r.get("status"), r.get("status")),
+                   "รายละเอียด": r.get("detail", ""), "ตรวจเมื่อ": r.get("at", "")} for r in _log_rows]
+    return list(reversed(_live_rows)) + _hist_rows
+
+@st.cache_data(ttl=8, show_spinner=False)
+def get_audit_rows(limit=500):
+    return list(db.audit_logs.find({}, {"_id": 0}).sort("datetime", -1).limit(limit))
+
 def clear_inspection_cache():
+    _shift_alert_rows.clear()
     get_inspections_list.clear()
     get_recent_reductions_cached.clear()
 
@@ -1028,6 +1074,25 @@ def clear_tx_cache():
     get_active_borrows.clear()
     get_tx_history.clear()
     build_tx_history_df.clear()
+
+def _fetch_iot_logs(systems, limit, fields):
+    q = {"system": systems[0]} if len(systems) == 1 else {"system": {"$in": list(systems)}}
+    proj = {"_id": 0, **{f: 1 for f in fields}} if fields else {"_id": 0}
+    return list(db.iot_logs.find(q, proj).sort("datetime", -1).limit(limit))
+
+@st.cache_data(ttl=5, max_entries=20, show_spinner=False)
+def _iot_logs_live(systems, limit, fields):
+    return _fetch_iot_logs(systems, limit, fields)
+
+@st.cache_data(ttl=30, max_entries=20, show_spinner=False)
+def _iot_logs_hist(systems, limit, fields):
+    return _fetch_iot_logs(systems, limit, fields)
+
+def get_iot_logs(systems, limit, fields, ttl_tag="hist"):
+    """อ่าน iot_logs ล่าสุดแบบมีแคชร่วมทุกเซสชัน (เดิม query ใหม่ทุกครั้งที่หน้า/ส่วนสดรัน)
+    ttl_tag="live" = 5 วินาที (ตารางที่อัปเดตเองทุก 10 วินาที), "hist" = 30 วินาที (สถิติย้อนหลัง 5000 รายการ)"""
+    fn = _iot_logs_live if ttl_tag == "live" else _iot_logs_hist
+    return fn(tuple(systems), int(limit), tuple(fields) if fields else None)
 
 def clear_req_cache():
     get_pending_reqs.clear()
@@ -1281,9 +1346,8 @@ def render_water_pump_cards(mgr, pump_meta):
 def render_water_diag_history(pump_meta):
     """ประวัติสาเหตุการหลุด และการเปลี่ยนสถานะออนไลน์/ออฟไลน์จาก iot_logs"""
     with st.expander("📜 ประวัติสาเหตุการหลุด / ออฟไลน์-ออนไลน์ของบอร์ด (100 รายการล่าสุด)"):
-        hist = list(db.iot_logs.find({"system": {"$in": ["WATER_DIAG", "WATER_CONN"]}},
-                                     {"_id": 0, "datetime": 1, "system": 1, "location": 1, "status": 1, "raw": 1})
-                    .sort("datetime", -1).limit(100))
+        hist = get_iot_logs(("WATER_DIAG", "WATER_CONN"), 100,
+                            ("datetime", "system", "location", "status", "raw"), ttl_tag="live")
         if hist:
             names = {pk: title for pk, title, _ in pump_meta}
             hist_df = pd.DataFrame([{
@@ -4296,20 +4360,28 @@ def _render_tech_inspection_tab(tech_category_choice):
 # แต่ละจุดที่แสดงข้อมูลสด (การ์ดสถานะ, ตารางประวัติ ฯลฯ) ห่อด้วย live_fragment: วาดใหม่เฉพาะจุดนั้นทุก N วินาที
 # ส่วนอื่นของหน้า (ฟอร์ม, ปุ่ม, กราฟ) ไม่ถูกวาดใหม่ ถ้าข้อมูลไม่เปลี่ยน React จะไม่แตะ DOM เลย
 
+_SIG_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="dbsig")
+
+@st.cache_data(ttl=5, show_spinner=False)
 def _db_signature():
-    """ลายเซ็นข้อมูลที่ผู้ใช้อื่นหรือ GitHub Actions เขียนลง MongoDB (query ด้วย index ทีละ 1 เอกสาร)"""
-    def last(coll, field, query=None):
-        d = db[coll].find_one(query or {}, {"_id": 0, field: 1}, sort=[(field, -1)])
+    """ลายเซ็นข้อมูลที่ผู้ใช้อื่นหรือ GitHub Actions เขียนลง MongoDB (query ด้วย index ทีละ 1 เอกสาร)
+    - ยิงทั้ง 8 query พร้อมกัน (เดิมทีละตัว = 8 รอบ network ต่อการคลิก) → เหลือเวลาราว 1 รอบ
+    - แคชร่วมทุกเซสชัน/แท็บ 5 วินาที: คลิกถี่ ๆ หรือเปิดหลายแท็บ ไม่ query ซ้ำ"""
+    def last(coll, field):
+        d = db[coll].find_one({}, {"_id": 0, field: 1}, sort=[(field, -1)])
         return d.get(field) if d else None
-    return (
-        last("inspections", "id"), last("transactions", "id"),
-        db.transactions.count_documents({"status": "กำลังยืม"}),
-        last("requisition_requests", "id"), db.requisition_requests.count_documents({"status": "รออนุมัติ"}),
-        last("defective_items", "id"), db.defective_items.count_documents({"status": "รอดำเนินการ"}),
-        last("shift_alert_log", "at"),
-    )
+    jobs = [
+        (last, "inspections", "id"), (last, "transactions", "id"),
+        (db.transactions.count_documents, {"status": "กำลังยืม"}),
+        (last, "requisition_requests", "id"), (db.requisition_requests.count_documents, {"status": "รออนุมัติ"}),
+        (last, "defective_items", "id"), (db.defective_items.count_documents, {"status": "รอดำเนินการ"}),
+        (last, "shift_alert_log", "at"),
+    ]
+    futures = [_SIG_POOL.submit(fn, *args) for fn, *args in jobs]
+    return tuple(f.result(timeout=15) for f in futures)
 
 def _clear_shared_caches():
+    _db_signature.clear()
     refresh_items()
     clear_tx_cache()
     clear_req_cache()
@@ -4508,7 +4580,7 @@ def render_drawer_status():
 
 @live_fragment
 def render_servo_logs():
-    servo_db_logs = list(db.iot_logs.find({"system": "SERVO"}, {"_id": 0}).sort("datetime", -1).limit(50))
+    servo_db_logs = get_iot_logs(("SERVO",), 50, None, ttl_tag="live")
     if servo_db_logs:
         st.dataframe(pd.DataFrame(servo_db_logs), use_container_width=True, hide_index=True)
     else:
@@ -4561,46 +4633,15 @@ def render_mqtt_feed():
 def render_shift_alert_history():
     st.caption("ระบบบันทึกผลของแต่ละกะหลังสิ้นสุดช่วงส่งผลตรวจแล้วเท่านั้น (เช่น กะ 1 บันทึกหลัง 10:00 น.) "
                "ช่วงของวันนี้ที่ยังไม่ปิดจึงแสดงสถานะสดจากผลตรวจที่ส่งเข้ามา และยังไม่ถูกบันทึก")
-    _status_th = {"alerted": "🔔 แจ้งเตือนแล้ว", "ok": "✅ ส่งผลตรวจแล้ว", "no_duty": "⏸️ ไม่มีช่างประจำ",
-                  "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
-                  "checking": "⏳ กำลังตรวจ / ค้าง"}
-    _now_h = get_now_th()
-    _today_h = _now_h.strftime("%Y-%m-%d")
-    _now_hs = _now_h.strftime("%Y-%m-%d %H:%M:%S")
-    _logged = {d.get("key") for d in db.shift_alert_log.find({"date": _today_h}, {"_id": 0, "key": 1})}
-    _live_rows = []
-    # สถานะสดของช่วงวันนี้ที่ยังไม่มีบันทึก (ยังไม่ปิดช่วง หรือรอรอบตรวจถัดไป)
-    for _k, (_lbl, _s_hm, _e_hm) in SHIFT_WINDOWS.items():
-        if f"{_today_h}|{_k}" in _logged:
-            continue
-        _w_start, _w_end = f"{_today_h} {_s_hm}:00", f"{_today_h} {_e_hm}:59"
-        if _now_hs < _w_start:
-            _live_st, _live_detail = "🕒 ยังไม่ถึงช่วง", f"เริ่มส่งผลตรวจได้ {_s_hm} น."
-        else:
-            _insp = list(db.inspections.find({"inspection_date": {"$gte": _w_start, "$lte": _w_end}},
-                                             {"_id": 0, "inspection_date": 1}).sort("inspection_date", -1).limit(1))
-            _n = db.inspections.count_documents({"inspection_date": {"$gte": _w_start, "$lte": _w_end}}) if _insp else 0
-            _closed = _now_hs > _w_end
-            if _insp:
-                _live_st = "✅ ส่งผลตรวจแล้ว"
-                _live_detail = f"{_n} รายการ ล่าสุด {str(_insp[0]['inspection_date'])[11:16]} น."
-            else:
-                _live_st = "⏳ ยังไม่มีผลตรวจ"
-                _live_detail = f"ช่วงส่งผล {_s_hm}-{_e_hm} น."
-            _live_detail += " · ปิดช่วงแล้ว รอระบบตรวจบันทึก" if _closed else " · ยังไม่ปิดช่วง (ยังไม่บันทึก)"
-        _live_rows.append({"วันที่": _today_h, "กะ": _lbl, "สถานะ": _live_st, "รายละเอียด": _live_detail, "ตรวจเมื่อ": "สด"})
-    _log_rows = list(db.shift_alert_log.find({}, {"_id": 0}).sort("at", -1).limit(15))
-    _hist_rows = [{"วันที่": r.get("date"), "กะ": SHIFT_WINDOWS.get(r.get("shift"), (r.get("shift"),))[0],
-                   "สถานะ": _status_th.get(r.get("status"), r.get("status")),
-                   "รายละเอียด": r.get("detail", ""), "ตรวจเมื่อ": r.get("at", "")} for r in _log_rows]
-    if _live_rows or _hist_rows:
-        st.dataframe(pd.DataFrame(list(reversed(_live_rows)) + _hist_rows), hide_index=True, use_container_width=True)
+    _rows = _shift_alert_rows()
+    if _rows:
+        st.dataframe(pd.DataFrame(_rows), hide_index=True, use_container_width=True)
     else:
         st.caption("ยังไม่มีประวัติการแจ้งเตือน")
 
 @live_fragment
 def render_audit_log():
-    audit_rows = list(db.audit_logs.find({}, {"_id": 0}).sort("datetime", -1).limit(500))
+    audit_rows = get_audit_rows()
     if audit_rows:
         audit_df = pd.DataFrame(audit_rows)
         if "actor" in audit_df.columns:
@@ -5346,7 +5387,7 @@ if st.session_state.role == ROLE_ADMIN:
 
         st.markdown("---")
         st.markdown("#### 📊 สถิติและประวัติการแจ้งเตือนระดับน้ำ (Water Alarm Incident Analytics)")
-        water_logs = list(db.iot_logs.find({"system": "WATER"}, {"_id": 0, "datetime": 1, "location": 1, "status": 1}).sort("datetime", -1).limit(5000))
+        water_logs = get_iot_logs(("WATER",), 5000, ("datetime", "location", "status"))
         w_df = pd.DataFrame(water_logs)
 
         render_alarm_dashboard("water", w_df)
@@ -5366,6 +5407,7 @@ if st.session_state.role == ROLE_ADMIN:
                     })
                 if ins:
                     db.iot_logs.insert_many(ins)
+                    _iot_logs_hist.clear()  # ให้กราฟสถิติเห็นข้อมูลที่นำเข้าทันที
                 done(f"นำเข้าข้อมูลประวัติระดับน้ำ {len(ins)} รายการสำเร็จ!")
 
     # -----------------------------------------------------------------
@@ -5412,7 +5454,7 @@ if st.session_state.role == ROLE_ADMIN:
 
         st.markdown("---")
         st.markdown("#### 📊 สถิติและประวัติสัญญาณแจ้งเตือนอัคคีภัย (Fire Alarm Incident Analytics)")
-        fire_logs = list(db.iot_logs.find({"system": "FIRE"}, {"_id": 0, "datetime": 1, "location": 1, "status": 1}).sort("datetime", -1).limit(5000))
+        fire_logs = get_iot_logs(("FIRE",), 5000, ("datetime", "location", "status"))
         f_df = pd.DataFrame(fire_logs)
 
         with st.expander("📂 นำเข้าไฟล์ `fire_log.csv` จากการ์ด SD"):
@@ -5430,6 +5472,7 @@ if st.session_state.role == ROLE_ADMIN:
                     })
                 if ins:
                     db.iot_logs.insert_many(ins)
+                    _iot_logs_hist.clear()  # ให้กราฟสถิติเห็นข้อมูลที่นำเข้าทันที
                 done(f"นำเข้าข้อมูลประวัติอัคคีภัย {len(ins)} รายการสำเร็จ!")
 
         render_alarm_dashboard("fire", f_df)
