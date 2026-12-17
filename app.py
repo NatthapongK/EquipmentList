@@ -410,6 +410,39 @@ def send_line_push(message_text, token=None, group_id=None):
     except Exception as e:
         return False, str(e)
 
+# --- Water Alarm Client v2.5: topic วินิจฉัยการเชื่อมต่อ (retained) ---
+WATER_DIAG_TOPIC_PREFIX = "WaterAlarm/diag/"   # WaterAlarm/diag/<ชื่อบอร์ด> : "<สาเหตุ> | RSSI ตอนนี้ <n> dBm | heap <n> | v2.5"
+WATER_RSSI_TOPIC_PREFIX = "WaterAlarm/rssi/"   # WaterAlarm/rssi/<ชื่อบอร์ด> : ตัวเลข dBm ทุก 60 วินาที
+WATER_DIAG_CAUSE_PREFIXES = (
+    "บอร์ดเริ่มใหม่", "รีสตาร์ทเองเพราะ Wi-Fi หลุดนาน", "รีสตาร์ทเองเพราะ MQTT หลุดนาน",
+    "Wi-Fi หลุด", "MQTT หลุด", "ต่อใหม่ (ไม่พบสาเหตุ)",
+)
+WATER_BOARD_KEYS = ("A", "B", "C", "D", "UNDERGROUND")
+
+def water_board_key(board_name):
+    """แปลงชื่อบอร์ด (TransferpumpA / Underground pump) เป็นคีย์ภายใน A-D / UNDERGROUND"""
+    up = str(board_name).upper().replace(" ", "")
+    if "UNDERGROUND" in up:
+        return "UNDERGROUND"
+    key = up.replace("TRANSFERPUMP", "")
+    return key if key in WATER_BOARD_KEYS else None
+
+def parse_water_diag(payload):
+    """แยกข้อความ diag เป็น dict: cause, category, rssi_now, heap, version"""
+    parts = [p.strip() for p in str(payload).split("|")]
+    info = {"cause": parts[0] if parts else "", "rssi_now": None, "heap": None, "version": ""}
+    for p in parts[1:]:
+        m = re.search(r"RSSI\D*?(-?\d+)", p)
+        if m and info["rssi_now"] is None:
+            info["rssi_now"] = int(m.group(1))
+        elif p.lower().startswith("heap"):
+            m = re.search(r"(\d+)", p)
+            info["heap"] = int(m.group(1)) if m else None
+        elif re.match(r"^v\d", p, re.I):
+            info["version"] = p
+    info["category"] = next((c for c in WATER_DIAG_CAUSE_PREFIXES if info["cause"].startswith(c)), "อื่นๆ")
+    return info
+
 SERVO_AUTO_LOCK_SECONDS = 60 * 60  # เปิดค้างครบ 1 ชั่วโมง ให้สั่งล็อกอัตโนมัติ
 
 class CentralIoTManager:
@@ -432,6 +465,12 @@ class CentralIoTManager:
             "A": True, "B": True, "C": True, "D": True, "UNDERGROUND": True
         }
         self.water_last_msg = "พร้อมทำงาน (Ready)"
+        # ข้อมูลวินิจฉัยการเชื่อมต่อต่อบอร์ด (สาเหตุหลุดล่าสุด, เวลาออฟไลน์, RSSI)
+        self.water_diag = {k: {
+            "offline_since": None, "last_offline": None, "last_online": None,
+            "cause": "", "category": "", "cause_at": None, "cause_retained": False, "diag_raw": "",
+            "heap": None, "version": "", "rssi": None, "rssi_at": None, "rssi_retained": False,
+        } for k in WATER_BOARD_KEYS}
         self.fire_status = "CLEAR"
         self.fire_location = "- (ระบบปกติ)"
         self.fire_dev_state = "UNKNOWN"   # สถานะที่ ESP32 รายงาน: ONLINE / OFFLINE
@@ -486,11 +525,86 @@ class CentralIoTManager:
         except Exception:
             pass
 
-    def handle_message(self, topic, payload_str):
+    def seed_water_diag_from_db(self):
+        """โหลดสาเหตุล่าสุดและเวลาหลุด/ต่อล่าสุดจาก iot_logs (กันข้อมูลหายเมื่อแอปรีสตาร์ท)"""
+        try:
+            for k in WATER_BOARD_KEYS:
+                d = db.iot_logs.find_one({"system": "WATER_DIAG", "location": k}, {"_id": 0}, sort=[("datetime", -1)])
+                conn = db.iot_logs.find_one({"system": "WATER_CONN", "location": k}, {"_id": 0}, sort=[("datetime", -1)])
+                with self.lock:
+                    w = self.water_diag[k]
+                    if d:
+                        info = parse_water_diag(d.get("raw", ""))
+                        w.update({"cause": info["cause"], "category": info["category"], "cause_at": d.get("datetime"),
+                                  "diag_raw": d.get("raw", ""), "heap": info["heap"], "version": info["version"]})
+                    if conn:
+                        if conn.get("status") == "OFFLINE":
+                            w["last_offline"] = conn.get("datetime")
+                        else:
+                            w["last_online"] = conn.get("datetime")
+                            off = db.iot_logs.find_one({"system": "WATER_CONN", "location": k, "status": "OFFLINE"},
+                                                       {"_id": 0, "datetime": 1}, sort=[("datetime", -1)])
+                            w["last_offline"] = off.get("datetime") if off else None
+        except Exception:
+            pass
+
+    def set_water_online(self, key, online, raw_msg=""):
+        """อัปเดตสถานะออนไลน์ของบอร์ด และบันทึกเวลาที่หลุด/กลับมา (บันทึก log เฉพาะตอนสถานะเปลี่ยน)"""
+        now_s = get_now_str("%Y-%m-%d %H:%M:%S")
+        with self.lock:
+            prev = self.water_online.get(key, True)
+            self.water_online[key] = online
+            w = self.water_diag[key]
+            changed = prev != online or (not online and not w["offline_since"])
+            if online and changed:
+                w["offline_since"] = None
+                w["last_online"] = now_s
+            elif not online and changed:
+                w["offline_since"] = now_s
+                w["last_offline"] = now_s
+        if changed:
+            self.log_to_db("WATER_CONN", key, "ONLINE" if online else "OFFLINE", raw_msg)
+
+    def handle_water_diag(self, topic, msg, retained=False):
+        """WaterAlarm/diag/<บอร์ด> และ WaterAlarm/rssi/<บอร์ด>"""
+        is_diag = topic.startswith(WATER_DIAG_TOPIC_PREFIX)
+        board = topic[len(WATER_DIAG_TOPIC_PREFIX if is_diag else WATER_RSSI_TOPIC_PREFIX):]
+        key = water_board_key(board)
+        if not key or not msg:
+            return
+        now_s = get_now_str("%Y-%m-%d %H:%M:%S")
+        if not is_diag:
+            try:
+                rssi = int(float(msg))
+            except ValueError:
+                return
+            with self.lock:
+                self.water_diag[key].update({"rssi": rssi, "rssi_at": now_s, "rssi_retained": retained})
+            return
+        info = parse_water_diag(msg)
+        with self.lock:
+            w = self.water_diag[key]
+            is_new = msg != w["diag_raw"]
+            if is_new or not w["cause_at"]:
+                w.update({"cause": info["cause"], "category": info["category"], "cause_at": now_s,
+                          "cause_retained": retained, "diag_raw": msg, "heap": info["heap"], "version": info["version"]})
+            if info["rssi_now"] is not None and (w["rssi"] is None or not retained):
+                w.update({"rssi": info["rssi_now"], "rssi_at": now_s, "rssi_retained": retained})
+        if is_new:
+            # retained ที่ได้ซ้ำหลังแอปเชื่อมต่อใหม่จะตรงกับ log ล่าสุด -> ไม่บันทึกซ้ำ
+            last = db.iot_logs.find_one({"system": "WATER_DIAG", "location": key}, {"_id": 0, "raw": 1}, sort=[("datetime", -1)])
+            if not last or last.get("raw") != msg:
+                self.log_to_db("WATER_DIAG", key, info["category"], msg)
+
+    def handle_message(self, topic, payload_str, retained=False):
         msg = payload_str.strip()
         msg_up = msg.upper()
         t_low = topic.lower()
         self.add_feed(topic, msg)
+
+        if topic.startswith(WATER_DIAG_TOPIC_PREFIX) or topic.startswith(WATER_RSSI_TOPIC_PREFIX):
+            self.handle_water_diag(topic, msg, retained)
+            return
 
         if topic in ["esp8266/servo", "esp8266/servo/status"]:
             if msg_up in ["UP", "DOWN"]:
@@ -512,10 +626,10 @@ class CentralIoTManager:
                 sub = topic.split("/")[-1].upper()
                 key = "UNDERGROUND" if "UNDERGROUND" in sub else sub.replace("TRANSFERPUMP", "").strip()
                 if key in self.water_status and msg_up in ["ALARM", "NORMAL"]:
+                    self.set_water_online(key, True, msg)
                     with self.lock:
                         prev = self.water_status[key]
                         self.water_status[key] = msg_up
-                        self.water_online[key] = True
                     if prev != msg_up:
                         self.log_to_db("WATER", key, msg_up, msg)
                 return
@@ -530,13 +644,9 @@ class CentralIoTManager:
             ]
             for prefix, k in pumps_map:
                 if prefix in msg_up:
-                    with self.lock:
-                        if "OFFLINE" in msg_up:
-                            self.water_online[k] = False
-                        elif "ONLINE" in msg_up:
-                            self.water_online[k] = True
-                        else:
-                            self.water_online[k] = True
+                    self.set_water_online(k, "OFFLINE" not in msg_up, msg)  # เก็บเวลาหลุด/กลับมา
+                    if "OFFLINE" not in msg_up and "ONLINE" not in msg_up:  # Alarm / Normal (flow เดิม)
+                        with self.lock:
                             new_st = "NORMAL" if "NORMAL" in msg_up else "ALARM"
                             prev = self.water_status.get(k, "NORMAL")
                             self.water_status[k] = new_st
@@ -622,6 +732,8 @@ class CentralIoTManager:
                         ("fire_alarm", 0),
                         (cfg["topic_fire_relay"], 0),
                         (cfg["topic_fire_status"], 0),
+                        (WATER_DIAG_TOPIC_PREFIX + "#", 0),
+                        (WATER_RSSI_TOPIC_PREFIX + "#", 0),
                     ])
                 else:
                     self.connected = False
@@ -633,7 +745,7 @@ class CentralIoTManager:
             def on_message(c, userdata, msg):
                 try:
                     payload = msg.payload.decode("utf-8", errors="ignore")
-                    self.handle_message(msg.topic, payload)
+                    self.handle_message(msg.topic, payload, bool(getattr(msg, "retain", False)))
                 except Exception:
                     pass
 
@@ -709,6 +821,7 @@ def get_iot_manager(schema_version=""):
     # schema_version เปลี่ยนเมื่อโครงสร้างคลาสเปลี่ยน -> Streamlit สร้าง instance ใหม่ ไม่ใช้ของเก่าที่ค้างใน memory
 
     mgr = CentralIoTManager()
+    mgr.seed_water_diag_from_db()
     mgr.connect()
     threading.Thread(target=mgr._auto_lock_loop, name="servo-auto-lock", daemon=True).start()
     _shift_cfg = get_iot_config()
@@ -716,7 +829,7 @@ def get_iot_manager(schema_version=""):
                      name="shift-alert", daemon=True).start()
     return mgr
 
-iot_mgr = get_iot_manager("fire-device-status-v2")
+iot_mgr = get_iot_manager("water-diag-v1")
 
 # =====================================================================
 def compress_image_to_base64(uploaded_file, max_size=(800, 800), quality=80):
@@ -1084,6 +1197,74 @@ def fmt_age_th(sec):
     if sec < 86400:
         return f"{sec // 3600} ชั่วโมง"
     return f"{sec // 86400} วัน"
+
+def _age_since(dt_str):
+    """ข้อความ 'x นาที ที่แล้ว' จากสตริงเวลา (เวลาไทย)"""
+    try:
+        t = datetime.strptime(str(dt_str), "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_TH)
+        sec = (get_now_th() - t).total_seconds()
+        return "เมื่อสักครู่" if sec < 60 else f"{fmt_age_th(sec)} ที่แล้ว"
+    except (TypeError, ValueError):
+        return ""
+
+def render_water_diag_section(mgr, pump_meta):
+    """การ์ดสถานะการเชื่อมต่อของบอร์ด Water Alarm: ออนไลน์/ออฟไลน์, หลุดเมื่อไร, สาเหตุล่าสุด, RSSI"""
+    st.markdown("#### 🩺 สถานะการเชื่อมต่อของบอร์ด (Client Diagnostics)")
+    st.caption(f"Topic: `{WATER_DIAG_TOPIC_PREFIX}<บอร์ด>` และ `{WATER_RSSI_TOPIC_PREFIX}<บอร์ด>` (WaterAlarmClient v2.5) · "
+               "บอร์ดส่งสาเหตุได้หลังต่อกลับมาแล้วเท่านั้น ระหว่างออฟไลน์จึงแสดงสาเหตุล่าสุดที่ทราบ")
+    with mgr.lock:
+        snap = {k: dict(v) for k, v in mgr.water_diag.items()}
+        online = dict(mgr.water_online)
+    cols = st.columns(len(pump_meta))
+    for col, (pk, title, _desc) in zip(cols, pump_meta):
+        w = snap.get(pk, {})
+        on = online.get(pk, True)
+        pill = '<span class="pill pill-normal">ONLINE</span>' if on else '<span class="pill pill-off">OFFLINE</span>'
+        rows = []
+        if not on and w.get("offline_since"):
+            rows.append(f'<div class="row"><b>หลุดเมื่อ</b>{esc(w["offline_since"])} '
+                        f'<span class="muted">({esc(_age_since(w["offline_since"]))})</span></div>')
+        elif w.get("last_offline"):
+            rows.append(f'<div class="row"><b>หลุดล่าสุด</b>{esc(w["last_offline"])}</div>')
+        if on and w.get("last_online"):
+            rows.append(f'<div class="row"><b>ต่อกลับเมื่อ</b>{esc(w["last_online"])}</div>')
+        if w.get("cause"):
+            label = "สาเหตุล่าสุดที่ทราบ" if not on else "สาเหตุล่าสุด"
+            got = esc(w.get("cause_at") or "-")
+            if w.get("cause_retained"):
+                got += ' <span class="muted">(ข้อความค้างจาก broker: เวลาที่แอปได้รับ ไม่ใช่เวลาที่บอร์ดส่ง)</span>'
+            extra = " · ".join(x for x in [f"heap {w['heap']}" if w.get("heap") else "", w.get("version") or ""] if x)
+            rows.append(f'<div class="row"><b>{label}</b></div><div class="cause">{esc(w["cause"])}</div>'
+                        f'<div class="row"><b>ได้รับเมื่อ</b>{got}</div>'
+                        + (f'<div class="row muted">{esc(extra)}</div>' if extra else ""))
+        else:
+            rows.append('<div class="row muted">ยังไม่ได้รับข้อมูลสาเหตุจากบอร์ด (ต้องเป็นเฟิร์มแวร์ v2.5)</div>')
+        rssi = w.get("rssi")
+        if rssi is not None:
+            rc = "rssi-good" if rssi >= -67 else ("rssi-ok" if rssi >= -75 else "rssi-bad")
+            rq = "ดี" if rssi >= -67 else ("พอใช้" if rssi >= -75 else ("อ่อน" if rssi >= -85 else "แย่มาก"))
+            stale = " · ค่าล่าสุดก่อนหลุด" if not on else ""
+            rows.append(f'<div class="row"><b>RSSI</b><span class="{rc}">{rssi} dBm ({rq})</span> '
+                        f'<span class="muted">{esc(_age_since(w.get("rssi_at")))}{stale}</span></div>')
+        else:
+            rows.append('<div class="row muted">RSSI: ยังไม่มีข้อมูล</div>')
+        col.markdown(f'<div class="iot-card wdiag-card"><div class="hd"><span>{esc(title)}</span>{pill}</div>'
+                     + "".join(rows) + "</div>", unsafe_allow_html=True)
+
+    with st.expander("📜 ประวัติสาเหตุการหลุด / ออฟไลน์-ออนไลน์ (100 รายการล่าสุด)"):
+        hist = list(db.iot_logs.find({"system": {"$in": ["WATER_DIAG", "WATER_CONN"]}},
+                                     {"_id": 0, "datetime": 1, "system": 1, "location": 1, "status": 1, "raw": 1})
+                    .sort("datetime", -1).limit(100))
+        if hist:
+            names = {pk: title for pk, title, _ in pump_meta}
+            st.dataframe(pd.DataFrame([{
+                "เวลา (แอปได้รับ)": h.get("datetime"), "บอร์ด": names.get(h.get("location"), h.get("location")),
+                "ประเภท": "สาเหตุ" if h.get("system") == "WATER_DIAG" else "สถานะ",
+                "สถานะ/หมวดสาเหตุ": h.get("status"),
+                "รายละเอียด": h.get("raw") if h.get("system") == "WATER_DIAG" else "",
+            } for h in hist]), hide_index=True, use_container_width=True)
+        else:
+            st.info("ยังไม่มีประวัติ")
 
 def get_solar_sheet_df():
     """โหลดข้อมูลชีตโซลาร์ตามค่าที่ตั้งไว้ในกล่อง 'แหล่งข้อมูล' (หรือไฟล์ CSV ที่อัปโหลด) คืนค่า (DataFrame|None, ข้อความผิดพลาด)"""
@@ -1890,6 +2071,14 @@ section[data-testid="stSidebar"] .stRadio > div[role="radiogroup"] > label:has(i
 }
 .iot-card .hd { font-size: 0.71rem; color: var(--muted); text-transform: uppercase; font-weight: 700; margin-bottom: 0.4rem; }
 .water-status-card .hd { font-size: 1rem; line-height: 1.35; color: #E2E8F0; text-transform: none; }
+.wdiag-card .hd { display: flex; justify-content: space-between; align-items: center; gap: .4rem;
+  font-size: .95rem; color: #E2E8F0; text-transform: none; }
+.wdiag-card .row { font-size: .78rem; color: #CBD5E1; margin-top: .38rem; line-height: 1.4; }
+.wdiag-card .row b { color: #94A3B8; font-weight: 600; margin-right: .25rem; }
+.wdiag-card .cause { font-size: .8rem; color: #F1F5F9; background: rgba(15, 23, 42, .35);
+  border: 1px solid var(--glass-border); border-radius: 10px; padding: .45rem .55rem; margin-top: .4rem; }
+.wdiag-card .muted { color: #64748B; font-size: .72rem; }
+.rssi-good { color: #34D399 !important; } .rssi-ok { color: #FBBF24 !important; } .rssi-bad { color: #F87171 !important; }
 .iot-card .bd { display: flex; justify-content: space-between; align-items: center; }
 .iot-card .nm { font-size: 0.94rem; font-weight: 700; color: #F8FAFC; }
 .pill {
@@ -4870,7 +5059,8 @@ if st.session_state.role == ROLE_ADMIN:
     # -----------------------------------------------------------------
     elif selected_admin_module.startswith("💧 5."):
         st.subheader("💧 ระบบตรวจจับระดับน้ำและปั๊มน้ำ (Water Level & Pump Alarm System)")
-        st.caption(f"เชื่อมโยงกับ NodeMCU Server & จอ TFT · Topic: `{cfg_iot['topic_water']}` และ `Water alarm/status/#` พร้อมแจ้งเตือนเข้ากลุ่ม LINE OA")
+        st.caption(f"เชื่อมโยงกับ NodeMCU Server & จอ TFT · Topic: `{cfg_iot['topic_water']}`, `Water alarm/status/#` "
+                   f"และ `{WATER_DIAG_TOPIC_PREFIX}#` / `{WATER_RSSI_TOPIC_PREFIX}#` พร้อมแจ้งเตือนเข้ากลุ่ม LINE OA")
 
         p_cols = st.columns(5)
         pump_meta = [
@@ -4891,6 +5081,8 @@ if st.session_state.role == ROLE_ADMIN:
                 f'<span class="pill {pill_c}">{pill_t}</span></div></div>',
                 unsafe_allow_html=True
             )
+
+        render_water_diag_section(iot_mgr, pump_meta)
 
         w_act1, w_act2, w_act3 = st.columns([1.2, 1.2, 1.6])
         if w_act1.button("📡 ส่งคำสั่ง CheckClients (ตรวจสอบสถานะออนไลน์)", type="primary", use_container_width=True):
