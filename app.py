@@ -237,6 +237,12 @@ def init_mongo():
     database.iot_logs.create_index([("system", 1), ("datetime", -1)])
     database.audit_logs.create_index([("datetime", -1)])
     database.audit_logs.create_index([("actor", 1), ("datetime", -1)])
+    # กระแสปั๊มน้ำ (CT): ค่าเฉลี่ยราย 5 นาที เก็บ 40 วัน
+    database.pump_ct.create_index([("pump", 1), ("t", 1)], unique=True)
+    database.pump_ct.create_index("t")
+    database.pump_ct.create_index("d")
+    database.pump_ct.create_index("at", expireAfterSeconds=40 * 86400)
+    database.pump_ct_alerts.create_index([("at", -1)])
 
     if database.items.count_documents({}, limit=1) == 0:
         database.items.insert_many(build_default_docs())
@@ -456,6 +462,75 @@ def parse_water_diag(payload):
     info["category"] = next((c for c in WATER_DIAG_CAUSE_PREFIXES if info["cause"].startswith(c)), "อื่นๆ")
     return info
 
+# --- กระแสปั๊มน้ำ 12 ตัว (CT คล้องสาย) : topic แยกจาก "Water alarm" เดิม ---
+CT_TOPIC_PREFIX = "WaterAlarm/ct/"  # WaterAlarm/ct/<ชื่อบอร์ด> : {"ct1": 10.8, "ct2": 0.0} (แอมป์) ทุก ~5 วินาที
+CT_RUN_AMP = 1.0          # กระแสเกินค่านี้ = ปั๊มกำลังเดิน
+CT_STALE_SEC = 60         # ไม่ได้รับค่านานเกินนี้ = ขาดการเชื่อมต่อ
+CT_MAX_GAP_SEC = 30       # ช่วงห่างสูงสุดที่นับเป็นชั่วโมงเดิน (กันนับเกินตอนบอร์ดหลุด)
+CT_MAINT_HOURS = 3000     # รอบบำรุงรักษาทุก N ชั่วโมงเดิน
+# เกณฑ์กระแสต่อชนิดปั๊ม (ต่ำ, สูง, สเกลเกจ) แอมป์ ค่าเริ่มต้นจากหน้าต้นแบบ ปรับให้ตรงป้ายมอเตอร์จริง
+CT_TYPES = {"tr": (7.0, 12.5, 16.0), "pu": (4.0, 7.5, 10.0), "p8": (3.5, 6.5, 10.0)}
+# (คีย์บอร์ด, ชื่อจุด, ชนิดปั๊ม, รหัสปั๊ม ct1, รหัสปั๊ม ct2, ชื่อสั้น)
+CT_SITES = [
+    ("A", "อาคาร A ห้องปั๊มน้ำ", "tr", "A1", "A2", "Transfer A"),
+    ("B", "อาคาร B ห้องปั๊มน้ำ", "tr", "B1", "B2", "Transfer B"),
+    ("C", "อาคาร C ห้องปั๊มน้ำ", "tr", "C1", "C2", "Transfer C"),
+    ("D", "อาคาร D ห้องปั๊มน้ำ", "tr", "D1", "D2", "Transfer D"),
+    ("UNDERGROUND", "ปั๊มสระว่ายน้ำใต้ดิน", "pu", "P1", "P2", "สระใต้ดิน"),
+    ("POOL8", "ปั๊มสระว่ายน้ำชั้น 8 อาคาร C", "p8", "S1", "S2", "สระชั้น 8"),
+]
+CT_PUMPS = {}  # รหัสปั๊ม -> ข้อมูลปั๊ม
+for _k, _site, _typ, _p1, _p2, _short in CT_SITES:
+    for _ch, _pid in ((1, _p1), (2, _p2)):
+        _lo, _hi, _mx = CT_TYPES[_typ]
+        CT_PUMPS[_pid] = {"id": _pid, "site_key": _k, "site": _site, "ch": _ch, "lo": _lo, "hi": _hi, "max": _mx,
+                          "short": _short, "name": f"{_short} ตัวที่ {_ch}"}
+
+def ct_board_key(board_name):
+    """ชื่อบอร์ดใน topic -> คีย์จุด: TransferpumpA / ClientA -> A, Underground pump / ClientP -> UNDERGROUND,
+    ชื่อที่มี POOL8 / FLOOR8 / S8 -> POOL8"""
+    key = water_board_key(board_name)
+    if key:
+        return key
+    up = str(board_name).upper().replace(" ", "").replace("_", "").replace("-", "")
+    rest = up[len("CLIENT"):] if up.startswith("CLIENT") else up
+    if rest in ("A", "B", "C", "D"):
+        return rest
+    if rest in ("P", "UG", "POOLUG", "UNDERGROUND"):
+        return "UNDERGROUND"
+    if any(x in up for x in ("POOL8", "FLOOR8", "S8")):
+        return "POOL8"
+    return None
+
+def ct_fault(pump_id, amp):
+    """'lo' = กระแสต่ำผิดปกติขณะเดิน, 'hi' = กระแสสูงเกินเกณฑ์, None = ปกติ/หยุด"""
+    p = CT_PUMPS[pump_id]
+    if amp is None or amp <= CT_RUN_AMP:
+        return None
+    return "lo" if amp < p["lo"] else "hi" if amp > p["hi"] else None
+
+def ct_store(rows, now_ts):
+    """บันทึกค่า CT ลง MongoDB: ค่าเฉลี่ย/สูงสุด/วินาทีที่เดิน ราย 5 นาที + ชั่วโมงเดินสะสม + เหตุกระแสผิดปกติ"""
+    dt = datetime.fromtimestamp(now_ts, TZ_TH)
+    b = dt.replace(minute=dt.minute - dt.minute % 5, second=0, microsecond=0)
+    t = b.strftime("%Y-%m-%d %H:%M")
+    ops, rt_ops = [], []
+    for pid, amp, run_s, new_fault in rows:
+        ops.append(pymongo.UpdateOne({"pump": pid, "t": t},
+                                     {"$inc": {"sum": amp, "n": 1, "run_s": run_s}, "$max": {"max": amp},
+                                      "$setOnInsert": {"at": b.astimezone(timezone.utc).replace(tzinfo=None),
+                                                       "d": b.strftime("%Y-%m-%d")}},
+                                     upsert=True))
+        if run_s > 0:
+            rt_ops.append(pymongo.UpdateOne({"_id": pid}, {"$inc": {"total_s": run_s}}, upsert=True))
+        if new_fault:
+            db.pump_ct_alerts.insert_one({"at": dt.strftime("%Y-%m-%d %H:%M:%S"), "pump": pid,
+                                          "kind": new_fault, "amp": round(amp, 2), "ack_by": "", "ack_at": ""})
+    if ops:
+        db.pump_ct.bulk_write(ops, ordered=False)
+    if rt_ops:
+        db.pump_runtime.bulk_write(rt_ops, ordered=False)
+
 SERVO_AUTO_LOCK_SECONDS = 60 * 60  # เปิดค้างครบ 1 ชั่วโมง ให้สั่งล็อกอัตโนมัติ
 
 class CentralIoTManager:
@@ -494,6 +569,37 @@ class CentralIoTManager:
             "CLUB": "NORMAL", "LIBRARY": "NORMAL", "ST": "NORMAL", "UNKNOWN": "NORMAL"
         }
         self.raw_mqtt_feed = []
+        self.ct_live = {}          # รหัสปั๊ม -> {"amp": แอมป์ล่าสุด, "ts": epoch ที่ได้รับ}
+        self.ct_fault_state = {}   # รหัสปั๊ม -> สถานะผิดปกติล่าสุด ('lo'/'hi'/None) ใช้บันทึกเหตุเฉพาะตอนเริ่มผิดปกติ
+
+    def handle_ct(self, topic, msg, retained=False):
+        """WaterAlarm/ct/<บอร์ด> : {"ct1": A, "ct2": A} -> ค่าสด + บันทึกลง MongoDB"""
+        key = ct_board_key(topic[len(CT_TOPIC_PREFIX):])
+        if not key or retained:
+            return  # ไม่รู้จักบอร์ด หรือเป็นค่าค้าง (retained) ที่ไม่ใช่ค่าปัจจุบัน
+        try:
+            data = json.loads(msg)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        site = next(s for s in CT_SITES if s[0] == key)
+        now_ts = time.time()
+        rows = []
+        with self.lock:
+            for ch, pid in ((1, site[3]), (2, site[4])):
+                v = data.get(f"ct{ch}")
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not (0 <= v < 100):
+                    continue
+                prev = self.ct_live.get(pid)
+                run_s = min(now_ts - prev["ts"], CT_MAX_GAP_SEC) if prev and prev["amp"] > CT_RUN_AMP else 0.0
+                self.ct_live[pid] = {"amp": float(v), "ts": now_ts}
+                fault = ct_fault(pid, float(v))
+                new_fault = fault if fault and self.ct_fault_state.get(pid) != fault else None
+                self.ct_fault_state[pid] = fault
+                rows.append((pid, float(v), run_s, new_fault))
+        if rows:
+            ct_store(rows, now_ts)
 
     def add_feed(self, topic, msg):
         now_s = get_now_str("%Y-%m-%d %H:%M:%S")
@@ -615,6 +721,10 @@ class CentralIoTManager:
         msg = payload_str.strip()
         msg_up = msg.upper()
         t_low = topic.lower()
+        if topic.startswith(CT_TOPIC_PREFIX):
+            # ค่า CT มาทุก ~5 วินาทีจาก 6 บอร์ด ไม่ใส่ใน MQTT Live (8.4) เพื่อไม่ให้ดันข้อความอื่นตกรายการ
+            self.handle_ct(topic, msg, retained)
+            return
         self.add_feed(topic, msg)
 
         if topic.startswith(WATER_DIAG_TOPIC_PREFIX) or topic.startswith(WATER_RSSI_TOPIC_PREFIX):
@@ -753,6 +863,7 @@ class CentralIoTManager:
                         (cfg["topic_fire_status"], 0),
                         (WATER_DIAG_TOPIC_PREFIX + "#", 0),
                         (WATER_RSSI_TOPIC_PREFIX + "#", 0),
+                        (CT_TOPIC_PREFIX + "#", 0),
                     ])
                 else:
                     self.connected = False
@@ -848,7 +959,7 @@ def get_iot_manager(schema_version=""):
                      name="shift-alert", daemon=True).start()
     return mgr
 
-iot_mgr = get_iot_manager("water-diag-v1")
+iot_mgr = get_iot_manager("water-diag-v1+ct-v1")
 
 # =====================================================================
 def compress_image_to_base64(uploaded_file, max_size=(800, 800), quality=80):
@@ -4451,6 +4562,9 @@ def render_admin_hero():
     </div>
     """, unsafe_allow_html=True)
 
+@live_fragment
+def render_admin_alerts():
+    """แบนเนอร์คำขอรออนุมัติ + กล่องแจ้งเตือนระบบ (แสดงเฉพาะหน้า 1. ภาพรวมระบบ)"""
     pending_reqs_all = get_pending_reqs()  # ข้อมูลสด (แคชถูกล้างเมื่อมีคำขอใหม่)
     overdue_reqs = [r for r in pending_reqs_all if (request_age_hours(r) or 0) >= pending_req_alert_hours]
     if pending_reqs_all:
@@ -4651,6 +4765,308 @@ def render_audit_log():
     else:
         st.info("ยังไม่มีประวัติการกระทำ")
 
+# ---------- แดชบอร์ดกระแสปั๊มน้ำ 12 ตัว (เมนู 5 แท็บที่ 2) : ค่าจริงจาก MQTT WaterAlarm/ct/<บอร์ด> ----------
+CT_CSS = """
+<style>
+.ct-kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:6px 0 12px; }
+.ct-kpi { background:linear-gradient(160deg,rgba(120,190,255,.12),rgba(120,190,255,.06)); border:1px solid rgba(150,210,255,.18);
+  border-radius:16px; padding:12px 14px; }
+.ct-kpi span { font-size:.78rem; color:#9db7cf; }
+.ct-kpi .num { font-size:1.6rem; font-weight:700; color:#e8f3ff; line-height:1.2; }
+.ct-kpi small { display:block; font-size:.74rem; color:#6f8aa3; }
+.ct-kpi.alert .num { color:#ff6b6b; }
+.ct-sites { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr)); gap:12px; }
+.ct-site { background:linear-gradient(160deg,rgba(120,190,255,.12),rgba(120,190,255,.06)); border:1px solid rgba(150,210,255,.18);
+  border-radius:16px; padding:12px 12px 6px; }
+.ct-site header { display:flex; justify-content:space-between; gap:8px; align-items:baseline; margin-bottom:4px; }
+.ct-site header b { color:#e8f3ff; } .ct-site header small { color:#6f8aa3; font-size:.75rem; }
+.ct-pump { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:2px 10px; align-items:center; padding:8px 4px;
+  border-top:1px solid rgba(150,210,255,.08); }
+.ct-pump .nm { color:#e8f3ff; font-weight:500; } .ct-pump .st { font-size:.78rem; color:#9db7cf; }
+.ct-pump .st.r { color:#34d399; } .ct-pump .st.x { color:#ff6b6b; }
+.ct-pump .amp { font-size:1.45rem; font-weight:700; color:#e8f3ff; text-align:right; white-space:nowrap; }
+.ct-pump .amp small { font-size:.8rem; color:#9db7cf; margin-left:2px; } .ct-pump .amp.x { color:#ff6b6b; }
+.ct-dot { width:9px; height:9px; border-radius:50%; background:#6f8aa3; display:inline-block; }
+.ct-dot.on { background:#34d399; } .ct-dot.bad { background:#ff6b6b; }
+.ct-gauge { grid-column:1/-1; position:relative; height:7px; border-radius:6px; background:rgba(255,255,255,.07); overflow:hidden; }
+.ct-gauge i { position:absolute; top:0; bottom:0; background:rgba(52,211,153,.18); }
+.ct-gauge b { position:absolute; left:0; top:0; bottom:0; border-radius:6px; background:linear-gradient(90deg,#2aa7d6,#4fd1ff); }
+.ct-gauge b.x { background:linear-gradient(90deg,#d64545,#ff6b6b); }
+.ct-spark { grid-column:1/-1; width:100%; height:28px; display:block; }
+.ct-meta { grid-column:1/-1; display:flex; justify-content:space-between; font-size:.75rem; color:#6f8aa3; }
+.ct-al { display:flex; gap:10px; align-items:center; padding:10px 14px; border-radius:14px; margin-bottom:6px;
+  background:rgba(255,107,107,.08); border:1px solid rgba(255,107,107,.25); border-left:4px solid #ff6b6b; color:#e8f3ff; }
+.ct-al.hi { background:rgba(251,191,36,.08); border-color:rgba(251,191,36,.25); border-left-color:#fbbf24; }
+.ct-al small { display:block; color:#9db7cf; font-size:.75rem; }
+.ct-bars { display:grid; gap:6px; }
+.ct-bar { display:grid; grid-template-columns:8.5em minmax(0,1fr) 3.5em; gap:10px; align-items:center; font-size:.82rem; color:#9db7cf; }
+.ct-bar .tr { height:12px; border-radius:6px; background:rgba(255,255,255,.06); overflow:hidden; }
+.ct-bar .tr i { display:block; height:100%; border-radius:6px; background:linear-gradient(90deg,#1f8fbf,#4fd1ff); }
+.ct-bar.p2 .tr i { background:linear-gradient(90deg,#1d7f63,#34d399); }
+.ct-bar em { font-style:normal; text-align:right; color:#e8f3ff; }
+.ct-cols { display:flex; align-items:flex-end; gap:8px; height:170px; padding-top:20px; }
+.ct-cols div { flex:1; display:flex; flex-direction:column; align-items:center; justify-content:flex-end; height:100%;
+  font-size:.75rem; color:#9db7cf; }
+.ct-cols i { width:100%; max-width:42px; border-radius:7px 7px 3px 3px; background:linear-gradient(180deg,#4fd1ff,#1a6f99);
+  position:relative; min-height:2px; }
+.ct-cols i span { position:absolute; top:-18px; left:50%; transform:translateX(-50%); font-size:.72rem; color:#e8f3ff; white-space:nowrap; }
+.ct-cols div:last-child i { background:linear-gradient(180deg,#34d399,#1d7f63); }
+.ct-note { margin-top:8px; font-size:.82rem; color:#fbbf24; }
+.ct-prog { height:8px; border-radius:5px; background:rgba(255,255,255,.07); overflow:hidden; min-width:80px; }
+.ct-prog i { display:block; height:100%; background:#4fd1ff; } .ct-prog i.w { background:#fbbf24; }
+.ct-table { width:100%; border-collapse:collapse; font-size:.85rem; color:#e8f3ff; }
+.ct-table th { text-align:left; font-weight:500; color:#9db7cf; font-size:.76rem; padding:7px 8px; border-bottom:1px solid rgba(150,210,255,.18); }
+.ct-table td { padding:7px 8px; border-bottom:1px solid rgba(150,210,255,.08); }
+.ct-tag { display:inline-block; font-size:.72rem; padding:1px 8px; border-radius:999px; border:1px solid; }
+.ct-tag.lo { color:#ff6b6b; border-color:rgba(255,107,107,.4); } .ct-tag.hi { color:#fbbf24; border-color:rgba(251,191,36,.4); }
+.ct-tag.off { color:#9db7cf; border-color:rgba(150,210,255,.18); }
+.ct-flow { display:flex; flex-wrap:wrap; gap:8px; }
+.ct-flow div { flex:1 1 150px; padding:10px; border-radius:12px; background:rgba(255,255,255,.04);
+  border:1px solid rgba(150,210,255,.18); font-size:.8rem; color:#9db7cf; }
+.ct-flow b { display:block; color:#4fd1ff; font-size:.85rem; }
+@media (max-width:860px) { .ct-kpis { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+</style>
+"""
+CT_FAULT_TXT = {"lo": "กระแสต่ำผิดปกติ อาจเดินตัวเปล่า (น้ำไม่มา)", "hi": "กระแสสูงเกินเกณฑ์ อาจโหลดเกิน"}
+
+@st.cache_data(ttl=10, show_spinner=False)
+def get_ct_buckets(hours=24):
+    """ค่ากระแสราย 5 นาทีย้อนหลัง N ชั่วโมง"""
+    since = (get_now_th() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M")
+    return list(db.pump_ct.find({"t": {"$gte": since}}, {"_id": 0, "pump": 1, "t": 1, "sum": 1, "n": 1, "max": 1, "run_s": 1}))
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_ct_daily_hours(days=7):
+    """{(รหัสปั๊ม, วันที่): ชั่วโมงเดิน} ย้อนหลัง N วัน (รวมวันนี้)"""
+    since = (get_now_th() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    rows = db.pump_ct.aggregate([{"$match": {"d": {"$gte": since}}},
+                                 {"$group": {"_id": {"pump": "$pump", "d": "$d"}, "s": {"$sum": "$run_s"}}}])
+    return {(r["_id"]["pump"], r["_id"]["d"]): r["s"] / 3600 for r in rows}
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_ct_runtime():
+    """ชั่วโมงเดินสะสมต่อปั๊ม (นับตั้งแต่เริ่มรับค่า CT)"""
+    return {d["_id"]: d.get("total_s", 0) / 3600 for d in db.pump_runtime.find({})}
+
+@st.cache_data(ttl=10, show_spinner=False)
+def get_ct_alerts(limit=20):
+    return list(db.pump_ct_alerts.find({}, {"_id": 0}).sort("at", -1).limit(limit))
+
+def ct_live_value(pid):
+    """(แอมป์ล่าสุด, สถานะข้อมูล 'ok' / 'stale' / 'wait')"""
+    with iot_mgr.lock:
+        v = iot_mgr.ct_live.get(pid)
+    if not v:
+        return None, "wait"
+    return v["amp"], ("stale" if time.time() - v["ts"] > CT_STALE_SEC else "ok")
+
+def ct_hours_today(buckets):
+    today = get_now_th().strftime("%Y-%m-%d")
+    out = {pid: 0.0 for pid in CT_PUMPS}
+    for b in buckets:
+        if b["t"].startswith(today) and b["pump"] in out:
+            out[b["pump"]] += b.get("run_s", 0) / 3600
+    return out
+
+def _f1(x):
+    return f"{x:,.1f}"
+
+@live_fragment
+def render_ct_live():
+    """สถานะปัจจุบัน: KPI, แจ้งเตือนกระแสผิดปกติ, การ์ดปั๊มแต่ละจุด"""
+    buckets = get_ct_buckets(24)
+    today_h = ct_hours_today(buckets)
+    total_h = get_ct_runtime()
+    live = {pid: ct_live_value(pid) for pid in CT_PUMPS}
+    fresh = {pid: a for pid, (a, stt) in live.items() if stt == "ok"}
+    running = [pid for pid, a in fresh.items() if a > CT_RUN_AMP]
+    faults = {pid: ct_fault(pid, a) for pid, a in fresh.items() if ct_fault(pid, a)}
+    boards_on = sum(1 for s in CT_SITES if any(pid in fresh for pid in (s[3], s[4])))
+
+    if not live or all(stt == "wait" for _, stt in live.values()):
+        st.info(f"⏳ รอข้อมูลจากบอร์ด: ยังไม่ได้รับค่ากระแสจาก topic `{CT_TOPIC_PREFIX}<ชื่อบอร์ด>` "
+                f"(MQTT {'เชื่อมต่ออยู่' if iot_mgr.connected else 'ยังไม่เชื่อมต่อ'})")
+
+    kpis = [
+        ("ปั๊มกำลังเดิน", f"{len(running)} / {len(CT_PUMPS)}", f"บอร์ดส่งค่าอยู่ {boards_on}/{len(CT_SITES)} จุด", ""),
+        ("กระแสรวมตอนนี้", f"{_f1(sum(fresh[p] for p in running))} A", "เฉพาะตัวที่เดิน วัดเฟสเดียว", ""),
+        ("ชั่วโมงเดินรวมวันนี้", f"{_f1(sum(today_h.values()))} ชม.", f"รวม {len(CT_PUMPS)} ตัว", ""),
+        ("กระแสผิดปกติ", f"{len(faults)} ตัว", ", ".join(faults) or "ไม่มี", "alert" if faults else ""),
+    ]
+    st.markdown('<div class="ct-kpis live">' + "".join(
+        f'<div class="ct-kpi {c}"><span>{a}</span><div class="num">{b}</div><small>{esc(d)}</small></div>'
+        for a, b, d, c in kpis) + "</div>", unsafe_allow_html=True)
+
+    # แจ้งเตือนกระแสผิดปกติที่ยังเกิดอยู่ พร้อมปุ่มรับทราบ
+    unacked = {a["pump"] for a in get_ct_alerts(50) if not a.get("ack_by")}
+    for pid, kind in faults.items():
+        p = CT_PUMPS[pid]
+        c1, c2 = st.columns([5, 1])
+        c1.markdown(
+            f'<div class="ct-al live {"hi" if kind == "hi" else ""}"><span class="ct-dot bad"></span><div>'
+            f'<b>{esc(p["name"])} ({esc(p["site"])})</b> {CT_FAULT_TXT[kind]}'
+            f'<small>ตอนนี้ {_f1(fresh[pid])} A · เกณฑ์ปกติ {_f1(p["lo"])}–{_f1(p["hi"])} A</small></div></div>',
+            unsafe_allow_html=True)
+        if pid in unacked and c2.button("รับทราบ", key=f"ct_ack_{pid}", use_container_width=True):
+            db.pump_ct_alerts.update_many({"pump": pid, "ack_by": ""},
+                                          {"$set": {"ack_by": get_display_name(st.session_state.username),
+                                                    "ack_at": get_now_str("%Y-%m-%d %H:%M:%S")}})
+            get_ct_alerts.clear()
+            log_audit("PUMP_CT_ACK", pid, detail=CT_FAULT_TXT[kind])
+            st.rerun()  # ทั้งหน้า: ให้ตารางประวัติแจ้งเตือนแสดงผู้รับทราบทันที
+
+    # การ์ดแต่ละจุด: สถานะ, กระแส, เกจช่วงปกติ, กราฟเล็ก 6 ชม., ชั่วโมงเดิน
+    since6 = (get_now_th() - timedelta(hours=6)).strftime("%Y-%m-%d %H:%M")
+    spark = {}
+    for b in sorted(buckets, key=lambda x: x["t"]):
+        if b["t"] >= since6 and b.get("n"):
+            spark.setdefault(b["pump"], []).append(b["sum"] / b["n"])
+    cards = []
+    for key, site, _typ, p1, p2, _short in CT_SITES:
+        rows = []
+        for pid in (p1, p2):
+            p = CT_PUMPS[pid]
+            amp, stt = live[pid]
+            kind = faults.get(pid)
+            on = stt == "ok" and amp > CT_RUN_AMP
+            if stt == "wait":
+                st_txt, st_cls, amp_txt = "รอข้อมูลจากบอร์ด", "", "–"
+            elif stt == "stale":
+                st_txt, st_cls, amp_txt = "ขาดการเชื่อมต่อ (ค่าล่าสุด)", "x", _f1(amp)
+            else:
+                st_txt = ("กระแสต่ำ" if kind == "lo" else "กระแสสูง") if kind else ("กำลังเดิน" if on else "หยุด")
+                st_cls, amp_txt = ("x" if kind else "r" if on else ""), _f1(amp)
+            w = min(100.0, (amp or 0) / p["max"] * 100) if stt == "ok" else 0
+            pts = spark.get(pid, [])
+            poly = ""
+            if len(pts) >= 2:
+                poly = " ".join(f"{i / (len(pts) - 1) * 100:.1f},{28 - min(v, p['max']) / p['max'] * 26:.1f}" for i, v in enumerate(pts))
+            rows.append(
+                f'<div class="ct-pump"><span class="ct-dot {"bad" if kind or stt == "stale" else "on" if on else ""}"></span>'
+                f'<div><div class="nm">{esc(p["name"])}</div><div class="st {st_cls}">{st_txt} · CT{p["ch"]}</div></div>'
+                f'<div class="amp {"x" if kind else ""}">{amp_txt}<small>A</small></div>'
+                f'<div class="ct-gauge" title="แถบเขียว = ช่วงกระแสปกติ"><i style="left:{p["lo"] / p["max"] * 100:.1f}%;'
+                f'width:{(p["hi"] - p["lo"]) / p["max"] * 100:.1f}%"></i><b class="{"x" if kind else ""}" style="width:{w:.1f}%"></b></div>'
+                + (f'<svg class="ct-spark" viewBox="0 0 100 30" preserveAspectRatio="none"><polyline points="{poly}" fill="none" '
+                   f'stroke="{"#ff6b6b" if kind else "#4fd1ff"}" stroke-width="1.4" vector-effect="non-scaling-stroke"/></svg>' if poly else "")
+                + f'<div class="ct-meta"><span>วันนี้ {_f1(today_h[pid])} ชม.</span><span>สะสม {total_h.get(pid, 0):,.0f} ชม.</span></div></div>')
+        cards.append(f'<div class="ct-site"><header><b>{esc(site)}</b><small>{key}</small></header>{"".join(rows)}</div>')
+    st.markdown('<div class="ct-sites live">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+@live_fragment
+def render_ct_history():
+    """กราฟย้อนหลัง 6/24 ชม., ชั่วโมงเดิน, รอบบำรุงรักษา, ประวัติแจ้งเตือน"""
+    import altair as alt
+    st.markdown("#### 📈 กราฟกระแสย้อนหลัง")
+    c1, c2 = st.columns([3, 2])
+    pid = c1.selectbox("เลือกปั๊ม", list(CT_PUMPS), key="ct_sel",
+                       format_func=lambda x: f"{CT_PUMPS[x]['name']} ({CT_PUMPS[x]['site']})")
+    rng = c2.radio("ช่วงเวลา", [6, 24], index=1, horizontal=True, key="ct_rng", format_func=lambda h: f"{h} ชม.")
+    p = CT_PUMPS[pid]
+    buckets = get_ct_buckets(24)
+    since = (get_now_th() - timedelta(hours=rng)).strftime("%Y-%m-%d %H:%M")
+    rows = sorted((b for b in buckets if b["pump"] == pid and b["t"] >= since and b.get("n")), key=lambda x: x["t"])
+    if not rows:
+        st.info("ยังไม่มีข้อมูลกระแสของปั๊มนี้ในช่วงเวลาที่เลือก (รอข้อมูลจากบอร์ด)")
+    else:
+        df = pd.DataFrame({"เวลา": pd.to_datetime([r["t"] for r in rows]), "กระแส (A)": [round(r["sum"] / r["n"], 2) for r in rows]})
+        ymax = max(p["max"], float(df["กระแส (A)"].max()) + 1)
+        y = alt.Y("กระแส (A):Q", scale=alt.Scale(domain=[0, ymax]))
+        band = alt.Chart(pd.DataFrame({"lo": [p["lo"]], "hi": [p["hi"]]})).mark_rect(opacity=0.12, color="#34d399").encode(
+            y=alt.Y("lo:Q", scale=alt.Scale(domain=[0, ymax])), y2="hi:Q")
+        rules = alt.Chart(pd.DataFrame({"v": [p["lo"], p["hi"]], "c": ["เกณฑ์ต่ำ", "เกณฑ์สูง"]})).mark_rule(strokeDash=[5, 5]).encode(
+            y="v:Q", color=alt.Color("c:N", scale=alt.Scale(domain=["เกณฑ์ต่ำ", "เกณฑ์สูง"], range=["#ff6b6b", "#fbbf24"]), legend=None))
+        line = alt.Chart(df).mark_area(line={"color": "#4fd1ff"}, color=alt.Gradient(
+            gradient="linear", stops=[alt.GradientStop(color="rgba(79,209,255,0.35)", offset=0),
+                                      alt.GradientStop(color="rgba(79,209,255,0)", offset=1)], x1=1, x2=1, y1=0, y2=1)).encode(
+            x=alt.X("เวลา:T", axis=alt.Axis(format="%H:%M", title=None)), y=y, tooltip=["เวลา:T", "กระแส (A):Q"])
+        st.altair_chart((band + rules + line).properties(height=280), use_container_width=True)
+        run_v = [r["sum"] / r["n"] for r in rows if r["sum"] / r["n"] > CT_RUN_AMP]
+        starts = sum(1 for a, b in zip(rows, rows[1:]) if a["sum"] / a["n"] <= CT_RUN_AMP < b["sum"] / b["n"])
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("เฉลี่ยขณะเดิน", f"{_f1(sum(run_v) / len(run_v))} A" if run_v else "–")
+        s2.metric("สูงสุด", f"{_f1(max(r.get('max', 0) for r in rows))} A")
+        s3.metric("จำนวนครั้งที่สตาร์ต", f"{starts} ครั้ง")
+        s4.metric("เดินรวมในช่วงนี้", f"{_f1(sum(r.get('run_s', 0) for r in rows) / 3600)} ชม.")
+
+    st.markdown("#### ⏱️ ชั่วโมงเดิน")
+    h1, h2 = st.columns(2)
+    today_h = ct_hours_today(buckets)
+    daily = get_ct_daily_hours(7)
+    with h1:
+        st.caption("วันนี้ (ตั้งแต่ 00:00 น.)")
+        mx = max(list(today_h.values()) + [1e-9])
+        st.markdown('<div class="ct-bars live">' + "".join(
+            f'<div class="ct-bar {"p2" if q["ch"] == 2 else ""}"><span>{q["id"]} · {esc(q["short"])}</span>'
+            f'<div class="tr"><i style="width:{today_h[k] / mx * 100 if mx > 1e-9 else 0:.1f}%"></i></div><em>{_f1(today_h[k])}</em></div>'
+            for k, q in CT_PUMPS.items()) + "</div>", unsafe_allow_html=True)
+        # เตือนเมื่อปั๊มคู่เดียวกันเดินไม่สลับกัน (7 วัน ต่างกันเกิน 2 เท่า)
+        notes = []
+        for _k, site, _t, a, b_, _s in CT_SITES:
+            ha = sum(v for (pp, _d), v in daily.items() if pp == a)
+            hb = sum(v for (pp, _d), v in daily.items() if pp == b_)
+            lo_h, hi_h = sorted((ha, hb))
+            if hi_h >= 5 and hi_h > 2 * lo_h:
+                notes.append(f"{a} เดิน {ha:,.0f} ชม. / {b_} เดิน {hb:,.0f} ชม. ใน 7 วัน: ควรตรวจการสลับตัวเดินของ{site}")
+        for n in notes:
+            st.markdown(f'<div class="ct-note">{esc(n)}</div>', unsafe_allow_html=True)
+    with h2:
+        st.caption(f"7 วันล่าสุด · {p['name']}")
+        now_th = get_now_th()
+        days = [(now_th - timedelta(days=6 - i)) for i in range(7)]
+        vals = [daily.get((pid, d.strftime("%Y-%m-%d")), 0.0) for d in days]
+        m = max(vals + [1e-9])
+        wd = ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."]
+        st.markdown('<div class="ct-cols live">' + "".join(
+            f'<div><i style="height:{v / m * 85 if m > 1e-9 else 0:.1f}%"><span>{_f1(v)}</span></i>{"วันนี้" if i == 6 else wd[d.weekday()]}</div>'
+            for i, (d, v) in enumerate(zip(days, vals))) + "</div>", unsafe_allow_html=True)
+
+    st.markdown(f"#### 🔧 รอบบำรุงรักษา (ทุก {CT_MAINT_HOURS:,} ชั่วโมงเดิน)")
+    total_h = get_ct_runtime()
+    trs = []
+    for k, q in CT_PUMPS.items():
+        tot = total_h.get(k, 0.0)
+        nxt = (int(tot // CT_MAINT_HOURS) + 1) * CT_MAINT_HOURS
+        rem = nxt - tot
+        pct = (CT_MAINT_HOURS - rem) / CT_MAINT_HOURS * 100
+        near = '<span class="ct-tag hi">ใกล้ถึงรอบ</span> ' if rem < 200 else ""
+        trs.append(f'<tr><td>{esc(q["name"])} <small style="color:#6f8aa3">({esc(q["site"])})</small></td><td>{tot:,.0f} ชม.</td>'
+                   f'<td><div class="ct-prog"><i class="{"w" if rem < 200 else ""}" style="width:{pct:.1f}%"></i></div></td>'
+                   f'<td>{near}{rem:,.0f} ชม.</td></tr>')
+    st.markdown('<table class="ct-table live"><thead><tr><th>ปั๊ม</th><th>ชั่วโมงสะสม</th><th>ถึงรอบถัดไป</th><th>เหลืออีก</th></tr></thead>'
+                f'<tbody>{"".join(trs)}</tbody></table>', unsafe_allow_html=True)
+    st.caption("ชั่วโมงสะสมนับตั้งแต่เริ่มรับค่า CT ในระบบนี้")
+
+    st.markdown("#### 🚨 ประวัติแจ้งเตือนกระแสผิดปกติ")
+    al = get_ct_alerts(20)
+    if not al:
+        st.caption("ยังไม่มีเหตุกระแสผิดปกติ")
+    else:
+        wait_tag = '<span class="ct-tag off">รอรับทราบ</span>'
+        st.markdown('<table class="ct-table live"><thead><tr><th>เวลา</th><th>ปั๊ม</th><th>เหตุการณ์</th><th>ค่ากระแส</th><th>รับทราบ</th></tr></thead><tbody>'
+                    + "".join(
+                        f'<tr><td>{esc(a["at"][5:16])}</td><td>{esc(CT_PUMPS.get(a["pump"], {}).get("name", a["pump"]))}</td>'
+                        f'<td><span class="ct-tag {a["kind"]}">{"กระแสต่ำ" if a["kind"] == "lo" else "กระแสสูง"}</span></td>'
+                        f'<td>{_f1(a.get("amp", 0))} A</td>'
+                        f'<td>{esc(a["ack_by"] + " " + a.get("ack_at", "")[11:16]) if a.get("ack_by") else wait_tag}</td></tr>'
+                        for a in al) + "</tbody></table>", unsafe_allow_html=True)
+
+def render_pump_ct_dashboard():
+    st.markdown(CT_CSS, unsafe_allow_html=True)
+    st.subheader("⚡ กระแสและชั่วโมงเดินปั๊มน้ำ 12 ตัว")
+    st.caption(f"ค่าจาก CT คล้องสาย ผ่าน MQTT topic `{CT_TOPIC_PREFIX}<ชื่อบอร์ด>` รูปแบบ `{{\"ct1\": 10.8, \"ct2\": 0.0}}` "
+               f"(topic แยกจาก `Water alarm` เดิม) · เก็บค่าเฉลี่ยราย 5 นาทีลง MongoDB · อัปเดตเองทุก {ADMIN_LIVE_REFRESH_SEC} วินาที")
+    render_ct_live()
+    render_ct_history()
+    st.markdown("#### 🔌 ข้อมูลมาจากไหน")
+    st.markdown(
+        '<div class="ct-flow">'
+        '<div><b>1. CT คล้องสาย</b>SCT-013 30A ปั๊มละ 1 ตัว คล้องสายไฟ 1 เฟส</div>'
+        '<div><b>2. ADS1115</b>แปลงสัญญาณ CT 2 ช่องต่อบอร์ด</div>'
+        '<div><b>3. บอร์ด ESP8266</b>แต่ละจุดคำนวณค่า A ทุก 5 วินาที</div>'
+        f'<div><b>4. MQTT</b>ส่งไป topic แยก <code>{CT_TOPIC_PREFIX}&lt;ชื่อบอร์ด&gt;</code></div>'
+        '<div><b>5. app.py</b>แสดงผล ตรวจเกณฑ์ และเก็บชั่วโมงเดินลง MongoDB</div></div>', unsafe_allow_html=True)
+
 if st.session_state.role == ROLE_ADMIN:
     ADMIN_NAV_ITEMS = [
         "📊 1. ภาพรวมระบบ (Overview)",
@@ -4725,7 +5141,7 @@ if st.session_state.role == ROLE_ADMIN:
 
     # Admin Top Hero Banner
     cfg_iot = get_iot_config()
-    render_admin_hero()  # ส่วนหัว/สถานะ/แจ้งเตือน อัปเดตสด
+    render_admin_hero()  # ส่วนหัว/สถานะ อัปเดตสด (แจ้งเตือนอยู่ที่หน้า 1. ภาพรวมระบบ)
 
     admin_cache_watch()  # ล้างแคชเมื่อข้อมูลในฐานข้อมูลเปลี่ยน (ไม่วาดอะไร)
 
@@ -4733,6 +5149,7 @@ if st.session_state.role == ROLE_ADMIN:
     # MODULE 1: EXECUTIVE OVERVIEW (Admin Dashboard V2 Glass Grid)
     # -----------------------------------------------------------------
     if selected_admin_module.startswith("📊 1."):
+        render_admin_alerts()  # คำขอรออนุมัติ/แจ้งเตือนระบบ แสดงเฉพาะหน้านี้
         st.subheader("📊 ภาพรวมศูนย์ควบคุม (Executive Overview)")
 
         _ov_df, _ov_err = get_solar_sheet_df()
@@ -5336,79 +5753,84 @@ if st.session_state.role == ROLE_ADMIN:
     # MODULE 4: WATER LEVEL & PUMP ALARM
     # -----------------------------------------------------------------
     elif selected_admin_module.startswith("💧 5."):
-        st.subheader("💧 ระบบตรวจจับระดับน้ำและปั๊มน้ำ (Water Level & Pump Alarm System)")
-        st.caption(f"เชื่อมโยงกับ NodeMCU Server & จอ TFT · Topic: `{cfg_iot['topic_water']}`, `Water alarm/status/#` "
-                   f"และ `{WATER_DIAG_TOPIC_PREFIX}#` / `{WATER_RSSI_TOPIC_PREFIX}#` พร้อมแจ้งเตือนเข้ากลุ่ม LINE OA")
+        water_tab1, water_tab2 = st.tabs(["💧 ระบบตรวจจับระดับน้ำและปั๊มน้ำ", "⚡ กระแสปั๊มน้ำ 12 ตัว"])
+        with water_tab1:
+            st.subheader("💧 ระบบตรวจจับระดับน้ำและปั๊มน้ำ (Water Level & Pump Alarm System)")
+            st.caption(f"เชื่อมโยงกับ NodeMCU Server & จอ TFT · Topic: `{cfg_iot['topic_water']}`, `Water alarm/status/#` "
+                       f"และ `{WATER_DIAG_TOPIC_PREFIX}#` / `{WATER_RSSI_TOPIC_PREFIX}#` พร้อมแจ้งเตือนเข้ากลุ่ม LINE OA")
 
-        pump_meta = [
-            ("A", "Transferpump A", "อาคาร A ห้องปั๊มน้ำ"),
-            ("B", "Transferpump B", "อาคาร B ห้องปั๊มน้ำ"),
-            ("C", "Transferpump C", "อาคาร C ห้องปั๊มน้ำ"),
-            ("D", "Transferpump D", "อาคาร D ห้องปั๊มน้ำ"),
-            ("UNDERGROUND", "Pool Ug Pump", "ห้องปั๊มสระว่ายน้ำใต้ดิน"),
-        ]
-        render_water_pump_cards(iot_mgr, pump_meta)
+            pump_meta = [
+                ("A", "Transferpump A", "อาคาร A ห้องปั๊มน้ำ"),
+                ("B", "Transferpump B", "อาคาร B ห้องปั๊มน้ำ"),
+                ("C", "Transferpump C", "อาคาร C ห้องปั๊มน้ำ"),
+                ("D", "Transferpump D", "อาคาร D ห้องปั๊มน้ำ"),
+                ("UNDERGROUND", "Pool Ug Pump", "ห้องปั๊มสระว่ายน้ำใต้ดิน"),
+            ]
+            render_water_pump_cards(iot_mgr, pump_meta)
 
-        w_act1, w_act2, w_act3 = st.columns([1.2, 1.2, 1.6])
-        with w_act1:  # combo เลือกปั๊ม (ซ่อนหัวข้อ ให้อยู่แนวเดียวกับปุ่ม)
-            sim_pump = st.selectbox("จำลอง/ส่งสถานะปั๊ม", label_visibility="collapsed", options=[
-                "TransferpumpA Normal", "TransferpumpA Alarm",
-                "TransferpumpB Normal", "TransferpumpB Alarm",
-                "TransferpumpC Normal", "TransferpumpC Alarm",
-                "TransferpumpD Normal", "TransferpumpD Alarm",
-                "Underground pump Normal", "Underground pump Alarm"
-            ])
-        if w_act2.button("📡 ส่งคำสั่ง CheckClients (ตรวจสอบสถานะออนไลน์)", type="primary", use_container_width=True):
-            iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            done("ส่งคำสั่ง CheckClients ไปยัง MQTT แล้ว")
+            w_act1, w_act2, w_act3 = st.columns([1.2, 1.2, 1.6])
+            with w_act1:  # combo เลือกปั๊ม (ซ่อนหัวข้อ ให้อยู่แนวเดียวกับปุ่ม)
+                sim_pump = st.selectbox("จำลอง/ส่งสถานะปั๊ม", label_visibility="collapsed", options=[
+                    "TransferpumpA Normal", "TransferpumpA Alarm",
+                    "TransferpumpB Normal", "TransferpumpB Alarm",
+                    "TransferpumpC Normal", "TransferpumpC Alarm",
+                    "TransferpumpD Normal", "TransferpumpD Alarm",
+                    "Underground pump Normal", "Underground pump Alarm"
+                ])
+            if w_act2.button("📡 ส่งคำสั่ง CheckClients (ตรวจสอบสถานะออนไลน์)", type="primary", use_container_width=True):
+                iot_mgr.publish(cfg_iot["topic_check_clients"], "CheckClients")
+                log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+                iot_mgr.publish(cfg_iot["topic_water"], "CheckClients")
+                log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+                done("ส่งคำสั่ง CheckClients ไปยัง MQTT แล้ว")
 
-        if w_act3.button("🚀 ส่งสถานะเข้า MQTT & แจ้งเตือน LINE OA", use_container_width=True):
-            iot_mgr.publish(cfg_iot["topic_water"], sim_pump)
-            log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
-            line_msg_map = {
-                "TransferpumpA Alarm": "Flood Alert⚠️ : อาคารA ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpA Normal": "อาคารA ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "TransferpumpB Alarm": "Flood Alert⚠️ : อาคารB ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpB Normal": "อาคารB ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "TransferpumpC Alarm": "Flood Alert⚠️ : อาคารC ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpC Normal": "อาคารC ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "TransferpumpD Alarm": "Flood Alert⚠️ : อาคารD ห้องปั้มน้ำผิดปกติ❌",
-                "TransferpumpD Normal": "อาคารD ห้องปั้มน้ำสถานะ : ปกติ✅",
-                "Underground pump Alarm": "Flood Alert⚠️ : ห้องปั้มสระว่ายน้ำใต้ดินผิดปกติ❌",
-                "Underground pump Normal": "ห้องปั้มสระว่ายน้ำใต้ดิน สถานะ : ปกติ✅",
-            }
-            ok_l, info_l = send_line_push(line_msg_map.get(sim_pump, sim_pump))
-            done(f"ส่ง MQTT '{sim_pump}' แล้ว (LINE Push: {info_l})")
+            if w_act3.button("🚀 ส่งสถานะเข้า MQTT & แจ้งเตือน LINE OA", use_container_width=True):
+                iot_mgr.publish(cfg_iot["topic_water"], sim_pump)
+                log_audit("IOT_COMMAND", "MQTT", detail="Publish command requested")
+                line_msg_map = {
+                    "TransferpumpA Alarm": "Flood Alert⚠️ : อาคารA ห้องปั้มน้ำผิดปกติ❌",
+                    "TransferpumpA Normal": "อาคารA ห้องปั้มน้ำสถานะ : ปกติ✅",
+                    "TransferpumpB Alarm": "Flood Alert⚠️ : อาคารB ห้องปั้มน้ำผิดปกติ❌",
+                    "TransferpumpB Normal": "อาคารB ห้องปั้มน้ำสถานะ : ปกติ✅",
+                    "TransferpumpC Alarm": "Flood Alert⚠️ : อาคารC ห้องปั้มน้ำผิดปกติ❌",
+                    "TransferpumpC Normal": "อาคารC ห้องปั้มน้ำสถานะ : ปกติ✅",
+                    "TransferpumpD Alarm": "Flood Alert⚠️ : อาคารD ห้องปั้มน้ำผิดปกติ❌",
+                    "TransferpumpD Normal": "อาคารD ห้องปั้มน้ำสถานะ : ปกติ✅",
+                    "Underground pump Alarm": "Flood Alert⚠️ : ห้องปั้มสระว่ายน้ำใต้ดินผิดปกติ❌",
+                    "Underground pump Normal": "ห้องปั้มสระว่ายน้ำใต้ดิน สถานะ : ปกติ✅",
+                }
+                ok_l, info_l = send_line_push(line_msg_map.get(sim_pump, sim_pump))
+                done(f"ส่ง MQTT '{sim_pump}' แล้ว (LINE Push: {info_l})")
 
-        render_water_diag_history(pump_meta)
+            render_water_diag_history(pump_meta)
 
-        st.markdown("---")
-        st.markdown("#### 📊 สถิติและประวัติการแจ้งเตือนระดับน้ำ (Water Alarm Incident Analytics)")
-        water_logs = get_iot_logs(("WATER",), 5000, ("datetime", "location", "status"))
-        w_df = pd.DataFrame(water_logs)
+            st.markdown("---")
+            st.markdown("#### 📊 สถิติและประวัติการแจ้งเตือนระดับน้ำ (Water Alarm Incident Analytics)")
+            water_logs = get_iot_logs(("WATER",), 5000, ("datetime", "location", "status"))
+            w_df = pd.DataFrame(water_logs)
 
-        render_alarm_dashboard("water", w_df)
+            render_alarm_dashboard("water", w_df)
 
-        with st.expander("📂 นำเข้าไฟล์ `log.csv` จากการ์ด SD ของบอร์ด ESP32-TFT"):
-            up_w_csv = st.file_uploader("เลือกไฟล์ log.csv (คอลัมน์ DateTime, Location, Status)", type=["csv"], key="up_water_csv")
-            if up_w_csv is not None and st.button("📥 บันทึกข้อมูลจาก log.csv ลงฐานข้อมูล", key="btn_imp_w"):
-                csv_df = pd.read_csv(up_w_csv)
-                ins = []
-                for _, r in csv_df.iterrows():
-                    ins.append({
-                        "datetime": str(r.get("DateTime", get_now_str())),
-                        "system": "WATER",
-                        "location": str(r.get("Location", "A")).strip().upper(),
-                        "status": str(r.get("Status", "NORMAL")).strip().upper(),
-                        "raw": "Imported from SD log.csv"
-                    })
-                if ins:
-                    db.iot_logs.insert_many(ins)
-                    _iot_logs_hist.clear()  # ให้กราฟสถิติเห็นข้อมูลที่นำเข้าทันที
-                done(f"นำเข้าข้อมูลประวัติระดับน้ำ {len(ins)} รายการสำเร็จ!")
+            with st.expander("📂 นำเข้าไฟล์ `log.csv` จากการ์ด SD ของบอร์ด ESP32-TFT"):
+                up_w_csv = st.file_uploader("เลือกไฟล์ log.csv (คอลัมน์ DateTime, Location, Status)", type=["csv"], key="up_water_csv")
+                if up_w_csv is not None and st.button("📥 บันทึกข้อมูลจาก log.csv ลงฐานข้อมูล", key="btn_imp_w"):
+                    csv_df = pd.read_csv(up_w_csv)
+                    ins = []
+                    for _, r in csv_df.iterrows():
+                        ins.append({
+                            "datetime": str(r.get("DateTime", get_now_str())),
+                            "system": "WATER",
+                            "location": str(r.get("Location", "A")).strip().upper(),
+                            "status": str(r.get("Status", "NORMAL")).strip().upper(),
+                            "raw": "Imported from SD log.csv"
+                        })
+                    if ins:
+                        db.iot_logs.insert_many(ins)
+                        _iot_logs_hist.clear()  # ให้กราฟสถิติเห็นข้อมูลที่นำเข้าทันที
+                    done(f"นำเข้าข้อมูลประวัติระดับน้ำ {len(ins)} รายการสำเร็จ!")
+
+        with water_tab2:
+            render_pump_ct_dashboard()
 
     # -----------------------------------------------------------------
     # MODULE 5: FIRE ALARM & RELAY RESET
