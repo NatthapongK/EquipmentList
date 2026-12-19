@@ -15,6 +15,7 @@ import json
 import hashlib
 import secrets
 import threading
+import gc
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageOps
 from bson import json_util
@@ -543,6 +544,7 @@ class CentralIoTManager:
         self.connected = False
         self.last_connect_err = ""
         self.client = None
+        self.stopped = False   # True = ตัวนี้ถูกแทนด้วยตัวใหม่แล้ว ห้ามต่อ MQTT/บันทึกอีก
         self.servo_status = "DOWN"
         self.servo_last_update = "--:--:--"
         self.servo_logs = []
@@ -820,6 +822,8 @@ class CentralIoTManager:
                 self.log_to_db("FIRE", msg, "ALERT", msg)
 
     def connect(self):
+        if self.stopped:
+            return False
         if mqtt is None:
             self.last_connect_err = "ยังไม่ได้ติดตั้ง paho-mqtt"
             return False
@@ -873,6 +877,8 @@ class CentralIoTManager:
                 self.connected = False
 
             def on_message(c, userdata, msg):
+                if self.stopped:
+                    return  # ตัวเก่าที่ถูกแทนแล้ว ไม่ต้องบันทึกซ้ำ
                 try:
                     payload = msg.payload.decode("utf-8", errors="ignore")
                     self.handle_message(msg.topic, payload, bool(getattr(msg, "retain", False)))
@@ -894,7 +900,7 @@ class CentralIoTManager:
 
     def _auto_lock_loop(self):
         """ตรวจทุก 15 วินาที: ถ้าลิ้นชักเปิดค้างครบเวลาที่กำหนดและออนไลน์อยู่ ให้ส่งคำสั่ง DOWN (ล็อก) อัตโนมัติ"""
-        while True:
+        while not self.stopped:
             time.sleep(15)
             try:
                 with self.lock:
@@ -909,6 +915,8 @@ class CentralIoTManager:
                 pass
 
     def publish(self, topic, payload, retain=False):
+        if self.stopped:
+            return False
         if not self.client or not self.connected:
             self.connect()
             time.sleep(0.5)
@@ -938,24 +946,42 @@ def on_duty_techs(shift_key, date_str, weekday):
     """ช่างที่อยู่กะนี้ในวันนั้น (ดู shift_alerts.on_duty_techs)"""
     return shift_alerts.on_duty_techs(db, shift_key, date_str, weekday)
 
-def shift_alert_loop(token, group_id):
-    while True:
+def shift_alert_loop(token, group_id, mgr):
+    while not mgr.stopped:  # หยุดเมื่อ manager ตัวนี้ถูกแทนด้วยตัวใหม่ กันแจ้งเตือนซ้ำ
         time.sleep(30)
         try:
             shift_alerts.run_shift_checks(db, get_now_th(), token, group_id, source="app")
         except Exception:
             pass
 
+def _shutdown_old_iot_managers():
+    """ปิดตัวรับ MQTT ตัวเก่าที่ยังค้างใน memory (รวมรุ่นก่อนที่ไม่มี stopped) ไม่ให้รับ/บันทึกข้อความซ้ำ"""
+    for old in [o for o in gc.get_objects() if type(o).__name__ == "CentralIoTManager"]:
+        try:
+            old.stopped = True
+            # แทนเมธอดบนตัวเก่า กันเธรดเดิมของรุ่นก่อนต่อ MQTT ใหม่หรือบันทึกลง DB อีก
+            old.connect = lambda *a, **k: False
+            old.publish = lambda *a, **k: False
+            old.handle_message = lambda *a, **k: None
+            c, old.client, old.connected = old.client, None, False
+            if c:
+                c.loop_stop()
+                c.disconnect()
+        except Exception:
+            pass
+
 @st.cache_resource
 def get_iot_manager(schema_version=""):
     # schema_version เปลี่ยนเมื่อโครงสร้างคลาสเปลี่ยน -> Streamlit สร้าง instance ใหม่ ไม่ใช้ของเก่าที่ค้างใน memory
+    # st.cache_resource ไม่ปิดตัวเก่าให้ ถ้าไม่ปิดเองจะมีตัวรับ 2 ตัว และ iot_logs จะมีแถวซ้ำ
+    _shutdown_old_iot_managers()
 
     mgr = CentralIoTManager()
     mgr.seed_water_diag_from_db()
     mgr.connect()
     threading.Thread(target=mgr._auto_lock_loop, name="servo-auto-lock", daemon=True).start()
     _shift_cfg = get_iot_config()
-    threading.Thread(target=shift_alert_loop, args=(_shift_cfg["line_token"], _shift_cfg["line_group_id"]),
+    threading.Thread(target=shift_alert_loop, args=(_shift_cfg["line_token"], _shift_cfg["line_group_id"], mgr),
                      name="shift-alert", daemon=True).start()
     return mgr
 
