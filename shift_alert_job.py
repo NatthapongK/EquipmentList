@@ -2,7 +2,7 @@
 
 ทำงานแม้แอป Streamlit หลับอยู่ และกันส่งซ้ำกับเธรดในแอปด้วยการจองสิทธิ์ใน shift_alerts
 ต้องตั้งค่า secrets ใน GitHub: MONGO_URI, LINE_TOKEN, LINE_GROUP_ID
-ตรวจเบรกเกอร์ (10:05 เปิด / 23:00 ปิด) ด้วยเมื่อตั้ง TUYA_ACCESS_ID, TUYA_ACCESS_SECRET, TUYA_DEVICE_ID (TUYA_ENDPOINT ไม่บังคับ)
+ตรวจเบรกเกอร์ (10:05 เปิด / 22:26 ปิด) ด้วยเมื่อตั้ง TUYA_ACCESS_ID, TUYA_ACCESS_SECRET, TUYA_DEVICE_ID (TUYA_ENDPOINT ไม่บังคับ)
 log ของ repo สาธารณะเปิดให้ทุกคนอ่าน -> พิมพ์เฉพาะวันที่ กะ และสถานะ ห้ามพิมพ์ชื่อช่างหรือค่าลับ
 """
 import os

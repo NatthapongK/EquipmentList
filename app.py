@@ -983,7 +983,7 @@ def shift_alert_loop(token, group_id, mgr, tuya_cfg=None):
             shift_alerts.run_shift_checks(db, get_now_th(), token, group_id, source="app")
         except Exception:
             pass
-        try:  # ตรวจเวลาเปิด/ปิดเบรกเกอร์ (10:05 / 23:00)
+        try:  # ตรวจเวลาเปิด/ปิดเบรกเกอร์ (10:05 / 22:26)
             tuya_breaker.run_breaker_checks(db, get_now_th(), tuya_cfg, token, group_id, source="app")
         except Exception:
             pass
@@ -4648,7 +4648,7 @@ def render_breaker_tab():
     c3.metric("แรงดัน (V)", fmt(data["volt"]))
     c4.metric("พลังงานสะสม (kWh)", fmt(data["kwh"]))
     c5.metric("สถานะ", sw)
-    st.caption(f"เกณฑ์: 10:05 ต้อง ≥ {tuya_breaker.BREAKER_ON_WATT:g} W (กะเช้าเปิด) · 23:00 ต้อง < {tuya_breaker.BREAKER_ON_WATT:g} W (กะบ่ายปิด) · ค่าอัปเดตทุก 60 วินาที")
+    st.caption(f"เกณฑ์: 10:05 ต้อง ≥ {tuya_breaker.BREAKER_ON_WATT:g} W (กะเช้าเปิด) · 22:26 ต้อง < {tuya_breaker.BREAKER_ON_WATT:g} W (กะบ่ายปิด) · ค่าอัปเดตทุก 60 วินาที")
     logs = list(db.breaker_alert_log.find({}, {"_id": 0}).sort([("date", -1), ("event", 1)]).limit(14))
     if logs:
         st.markdown("##### ผลตรวจเวลาเปิด/ปิดล่าสุด")
