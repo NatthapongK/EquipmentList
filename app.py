@@ -405,6 +405,14 @@ def get_iot_config():
         if saved not in (None, "None", ""):
             cfg[key] = saved
     return cfg
+
+def get_tuya_config():
+    """ค่าเบรกเกอร์ Tuya จาก st.secrets["tuya"] เท่านั้น (access_id, access_secret, device_id, endpoint)"""
+    try:
+        sec = st.secrets.get("tuya", {})
+    except Exception:
+        sec = {}
+    return {k: str(sec.get(k, "")) for k in ("access_id", "access_secret", "device_id", "endpoint") if sec.get(k)}
 # =====================================================================
 #  REAL-TIME MQTT & IOT BACKGROUND ENGINE (ADMIN ONLY)
 # =====================================================================
@@ -957,6 +965,7 @@ class CentralIoTManager:
 # ตรรกะทั้งหมดอยู่ใน shift_alerts.py เพื่อให้ GitHub Actions (shift_alert_job.py) ใช้ตรวจแทนได้ตอนแอปหลับ
 # หมายเหตุ: เธรดนี้เริ่มครั้งเดียวต่อการบูตแอป แก้โค้ดส่วนนี้แล้วต้อง Reboot แอปจึงจะมีผล
 import shift_alerts
+import tuya_breaker
 from shift_alerts import SHIFT_WINDOWS, WEEKDAY_TH, notify_shift_alert, send_line_message_obj
 
 def get_roster_on(date_str):
@@ -967,11 +976,15 @@ def on_duty_techs(shift_key, date_str, weekday):
     """ช่างที่อยู่กะนี้ในวันนั้น (ดู shift_alerts.on_duty_techs)"""
     return shift_alerts.on_duty_techs(db, shift_key, date_str, weekday)
 
-def shift_alert_loop(token, group_id, mgr):
+def shift_alert_loop(token, group_id, mgr, tuya_cfg=None):
     while not mgr.stopped:  # หยุดเมื่อ manager ตัวนี้ถูกแทนด้วยตัวใหม่ กันแจ้งเตือนซ้ำ
         time.sleep(30)
         try:
             shift_alerts.run_shift_checks(db, get_now_th(), token, group_id, source="app")
+        except Exception:
+            pass
+        try:  # ตรวจเวลาเปิด/ปิดเบรกเกอร์ (10:05 / 23:00)
+            tuya_breaker.run_breaker_checks(db, get_now_th(), tuya_cfg, token, group_id, source="app")
         except Exception:
             pass
 
@@ -1002,11 +1015,11 @@ def get_iot_manager(schema_version=""):
     mgr.connect()
     threading.Thread(target=mgr._auto_lock_loop, name="servo-auto-lock", daemon=True).start()
     _shift_cfg = get_iot_config()
-    threading.Thread(target=shift_alert_loop, args=(_shift_cfg["line_token"], _shift_cfg["line_group_id"], mgr),
+    threading.Thread(target=shift_alert_loop, args=(_shift_cfg["line_token"], _shift_cfg["line_group_id"], mgr, get_tuya_config()),
                      name="shift-alert", daemon=True).start()
     return mgr
 
-iot_mgr = get_iot_manager("water-diag-v1+ct-v1")
+iot_mgr = get_iot_manager("water-diag-v1+ct-v1+breaker-v1")
 
 # =====================================================================
 def compress_image_to_base64(uploaded_file, max_size=(800, 800), quality=80):
@@ -4609,6 +4622,40 @@ def render_admin_hero():
     </div>
     """, unsafe_allow_html=True)
 
+@st.cache_data(ttl=60, show_spinner=False)
+def get_breaker_status():
+    """ค่าเบรกเกอร์จาก Tuya Cloud (แคช 60 วินาที ประหยัดโควต้า API) คืน (ผลแปลงค่า, ข้อความ error)"""
+    try:
+        return tuya_breaker.parse_status(tuya_breaker.get_status(get_tuya_config())), ""
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+@live_fragment
+def render_breaker_tab():
+    """8.7 ค่าเบรกเกอร์ Tuya (W, A, V, kWh, สถานะ) + ผลตรวจเวลาเปิด/ปิดล่าสุด"""
+    if not tuya_breaker.is_configured(get_tuya_config()):
+        st.info("ยังไม่ได้ตั้งค่า [tuya] ใน Streamlit secrets (access_id, access_secret, device_id, endpoint)")
+        return
+    data, err = get_breaker_status()
+    if err:
+        st.error(f"อ่านค่าเบรกเกอร์ไม่สำเร็จ: {err}")
+        return
+    fmt = lambda v: "-" if v is None else f"{v:,.2f}"  # หน่วยอยู่ในหัวข้อ ค่าไม่ถูกตัดเมื่อจอแคบ
+    sw = {True: "🟢 ON", False: "🔴 OFF"}.get(data["switch"], "-")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("กำลังไฟ (W)", fmt(data["watt"]))
+    c2.metric("กระแส (A)", fmt(data["amp"]))
+    c3.metric("แรงดัน (V)", fmt(data["volt"]))
+    c4.metric("พลังงานสะสม (kWh)", fmt(data["kwh"]))
+    c5.metric("สถานะ", sw)
+    st.caption(f"เกณฑ์: 10:05 ต้อง ≥ {tuya_breaker.BREAKER_ON_WATT:g} W (กะเช้าเปิด) · 23:00 ต้อง < {tuya_breaker.BREAKER_ON_WATT:g} W (กะบ่ายปิด) · ค่าอัปเดตทุก 60 วินาที")
+    logs = list(db.breaker_alert_log.find({}, {"_id": 0}).sort([("date", -1), ("event", 1)]).limit(14))
+    if logs:
+        st.markdown("##### ผลตรวจเวลาเปิด/ปิดล่าสุด")
+        st.dataframe(pd.DataFrame(logs), hide_index=True, use_container_width=True)
+    with st.expander("ค่าดิบจากอุปกรณ์ (ใช้ดูชื่อ DP จริง)"):
+        st.json(data["raw"])
+
 @live_fragment
 def render_admin_alerts():
     """แบนเนอร์คำขอรออนุมัติ + กล่องแจ้งเตือนระบบ (แสดงเฉพาะหน้า 1. ภาพรวมระบบ)"""
@@ -4635,6 +4682,11 @@ def render_admin_alerts():
     ]
     if offline_water_nodes:
         system_alert_messages.append("จุดตรวจวัดน้ำออฟไลน์: " + ", ".join(offline_water_nodes))
+    # เบรกเกอร์เปิด/ปิดไม่ตรงเวลา (ผลตรวจวันนี้จาก tuya_breaker.run_breaker_checks)
+    for b in db.breaker_alert_log.find({"date": get_now_th().strftime("%Y-%m-%d"), "status": {"$in": ["alerted", "send_failed"]}}).sort("_id", 1):
+        hm, _, _, want_on = tuya_breaker.BREAKER_CHECKS.get(b.get("event"), ("-", "", "", True))
+        what = "ยังไม่ได้เปิดเบรกเกอร์" if want_on else "ยังไม่ได้ปิดเบรกเกอร์"
+        system_alert_messages.append(f"⚡ {what} (ตรวจเวลา {hm} น. วัดได้ {b.get('watt')} W) · ผู้รับผิดชอบ: {b.get('shift')} ({b.get('techs')})")
     if system_alert_messages:
         with st.expander(f"🔔 การแจ้งเตือนระบบ ({len(system_alert_messages)})", expanded=True):
             for alert_message in system_alert_messages:
@@ -6025,14 +6077,18 @@ if st.session_state.role == ROLE_ADMIN:
     # -----------------------------------------------------------------
     elif selected_admin_module.startswith("⚙️ 8."):
         st.subheader("⚙️ ตั้งค่าระบบ, เครือข่ายฮาร์ดแวร์ IoT และบัญชีช่าง")
-        set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6 = st.tabs([
+        set_tab1, set_tab2, set_tab3, set_tab4, set_tab5, set_tab6, set_tab7 = st.tabs([
             "🔧 8.1 เกณฑ์แจ้งเตือน & โควต้าตรวจประจำวัน",
             "👷 8.2 จัดการบัญชีช่าง",
             "📡 8.3 ตั้งค่า IoT",
             "🖥️ 8.4 MQTT Live",
             "📜 8.5 History Log",
-            "🗄️ 8.6 สำรอง/กู้คืนข้อมูล"
+            "🗄️ 8.6 สำรอง/กู้คืนข้อมูล",
+            "⚡ 8.7 เบรกเกอร์ไฟฟ้า"
         ])
+
+        with set_tab7:
+            render_breaker_tab()
 
         with set_tab1:
             col_s1, col_s2 = st.columns(2)
