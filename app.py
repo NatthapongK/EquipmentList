@@ -511,6 +511,21 @@ def ct_fault(pump_id, amp):
         return None
     return "lo" if amp < p["lo"] else "hi" if amp > p["hi"] else None
 
+CT_LINE_COOLDOWN_SEC = 600  # ส่ง LINE ซ้ำของปั๊มเดิมได้หลังผ่าน 10 นาที (กันแจ้งถี่ตอนกระแสแกว่งรอบเกณฑ์)
+_ct_line_last = {}           # รหัสปั๊ม -> epoch ที่ส่ง LINE ล่าสุด
+
+def ct_notify_line(pid, kind, amp, now_ts):
+    """แจ้งกระแสผิดปกติเข้ากลุ่ม LINE (ส่งในเธรดแยก ไม่ให้ MQTT ค้างรอ)"""
+    if now_ts - _ct_line_last.get(pid, 0) < CT_LINE_COOLDOWN_SEC:
+        return
+    _ct_line_last[pid] = now_ts
+    p = CT_PUMPS[pid]
+    msg = (f"⚡ แจ้งเตือนกระแสปั๊มน้ำผิดปกติ\n{p['name']} ({p['site']})\n"
+           f"{'กระแสต่ำผิดปกติ อาจเดินตัวเปล่า (น้ำไม่มา)' if kind == 'lo' else 'กระแสสูงเกินเกณฑ์ อาจโหลดเกิน'}\n"
+           f"ตอนนี้ {amp:.1f} A · เกณฑ์ปกติ {p['lo']:.1f}–{p['hi']:.1f} A\n"
+           f"เวลา {datetime.fromtimestamp(now_ts, TZ_TH).strftime('%d/%m/%Y %H:%M')} น.")
+    threading.Thread(target=send_line_push, args=(msg,), name="ct-line", daemon=True).start()
+
 def ct_store(rows, now_ts):
     """บันทึกค่า CT ลง MongoDB: ค่าเฉลี่ย/สูงสุด/วินาทีที่เดิน ราย 5 นาที + ชั่วโมงเดินสะสม + เหตุกระแสผิดปกติ"""
     dt = datetime.fromtimestamp(now_ts, TZ_TH)
@@ -528,6 +543,7 @@ def ct_store(rows, now_ts):
         if new_fault:
             db.pump_ct_alerts.insert_one({"at": dt.strftime("%Y-%m-%d %H:%M:%S"), "pump": pid,
                                           "kind": new_fault, "amp": round(amp, 2), "ack_by": "", "ack_at": ""})
+            ct_notify_line(pid, new_fault, amp, now_ts)
     if ops:
         db.pump_ct.bulk_write(ops, ordered=False)
     if rt_ops:
