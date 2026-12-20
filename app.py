@@ -549,6 +549,25 @@ def ct_store(rows, now_ts):
     if rt_ops:
         db.pump_runtime.bulk_write(rt_ops, ordered=False)
 
+# EMQX Cloud Serverless รับได้ไม่เกิน 10 subscription ต่อ client (เกินจะถูกทิ้งเงียบ ๆ) จึงรวมด้วย wildcard
+MQTT_MAX_SUBS = 10
+MQTT_WILDCARD_SUBS = [
+    "esp8266/servo/#",   # esp8266/servo + esp8266/servo/status
+    "Water alarm/#",     # Water alarm + Water alarm/status/<บอร์ด>
+    "WaterAlarm/#",      # WaterAlarm/diag/#, WaterAlarm/rssi/#, WaterAlarm/ct/#
+    "esp32/fire/#",      # esp32/fire/status
+]
+
+def mqtt_subscriptions(cfg):
+    """รายการ topic ที่ subscribe: wildcard ข้างบน + topic จากการตั้งค่าที่ wildcard ยังไม่ครอบ (ไม่ซ้ำ ไม่เกิน 10)"""
+    subs = list(MQTT_WILDCARD_SUBS)
+    for key in ("topic_servo_cmd", "topic_servo_status", "topic_water", "topic_check_clients",
+                "topic_fire", "topic_fire_relay", "topic_fire_status"):
+        t = cfg.get(key)
+        if t and not any(mqtt.topic_matches_sub(w, t) for w in subs):
+            subs.append(t)
+    return subs[:MQTT_MAX_SUBS]
+
 SERVO_AUTO_LOCK_SECONDS = 60 * 60  # เปิดค้างครบ 1 ชั่วโมง ให้สั่งล็อกอัตโนมัติ
 
 class CentralIoTManager:
@@ -870,22 +889,7 @@ class CentralIoTManager:
                 if rc == 0:
                     self.connected = True
                     self.last_connect_err = ""
-                    c.subscribe([
-                        (cfg["topic_servo_cmd"], 0),
-                        (cfg["topic_servo_status"], 0),
-                        (cfg["topic_water"], 0),
-                        ("Water alarm/status/#", 0),
-                        (cfg["topic_check_clients"], 0),
-                        (cfg["topic_fire"], 0),
-                        ("firealarm", 0),
-                        ("FireAlarm", 0),
-                        ("fire_alarm", 0),
-                        (cfg["topic_fire_relay"], 0),
-                        (cfg["topic_fire_status"], 0),
-                        (WATER_DIAG_TOPIC_PREFIX + "#", 0),
-                        (WATER_RSSI_TOPIC_PREFIX + "#", 0),
-                        (CT_TOPIC_PREFIX + "#", 0),
-                    ])
+                    c.subscribe([(t, 0) for t in mqtt_subscriptions(cfg)])
                 else:
                     self.connected = False
                     self.last_connect_err = f"MQTT rc={rc}"
