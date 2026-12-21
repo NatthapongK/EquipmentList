@@ -5166,7 +5166,49 @@ def render_pump_ct_dashboard():
         f'<div><b>4. MQTT</b>ส่งไป topic แยก <code>{CT_TOPIC_PREFIX}&lt;ชื่อบอร์ด&gt;</code></div>'
         '<div><b>5. app.py</b>แสดงผล ตรวจเกณฑ์ และเก็บชั่วโมงเดินลง MongoDB</div></div>', unsafe_allow_html=True)
 
+# Liquid Glass: เฉพาะผู้ออกแบบ/ดูแลระบบ บนจอคอม (>= 1024px และมีเมาส์) มือถือ/แท็บเล็ต/ช่างเห็นหน้าเดิม
+# blur ไม่เกิน 10px และไม่ใส่กระจกที่ตาราง เพื่อไม่ให้หน้าเว็บช้า
+ADMIN_LIQUID_GLASS_CSS = """<style>
+@media (min-width: 1024px) and (hover: hover) {
+  .stApp {
+    background-image:
+      radial-gradient(42% 38% at 12% 18%, rgba(56, 189, 248, 0.34), transparent 70%),
+      radial-gradient(38% 34% at 88% 14%, rgba(167, 139, 250, 0.26), transparent 70%),
+      radial-gradient(46% 40% at 78% 86%, rgba(45, 212, 191, 0.24), transparent 70%),
+      radial-gradient(36% 32% at 22% 92%, rgba(244, 114, 182, 0.16), transparent 70%),
+      var(--bg-mesh) !important;
+  }
+  .app-hero, .glass-kpi, .iot-card, .user-card, .brand-box, .req-banner,
+  [data-testid="stExpander"], [data-testid="stForm"], .stTabs [data-baseweb="tab-list"] {
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.05) 45%, rgba(255, 255, 255, 0.02) 100%) !important;
+    backdrop-filter: blur(10px) saturate(180%) !important;
+    -webkit-backdrop-filter: blur(10px) saturate(180%) !important;
+    border: 1px solid rgba(255, 255, 255, 0.26) !important;
+    border-top-color: rgba(255, 255, 255, 0.55) !important;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.60), inset 0 -1px 0 rgba(255, 255, 255, 0.10),
+                inset 0 0 22px rgba(255, 255, 255, 0.05), 0 12px 32px rgba(0, 10, 30, 0.38) !important;
+  }
+  section[data-testid="stSidebar"] {
+    backdrop-filter: blur(10px) saturate(170%) !important;
+    -webkit-backdrop-filter: blur(10px) saturate(170%) !important;
+  }
+  .stApp button, .stApp [data-baseweb="input"], .stApp [data-baseweb="base-input"],
+  .stApp [data-baseweb="select"] > div, .stApp [data-baseweb="textarea"], [data-testid="stAlert"] {
+    backdrop-filter: blur(8px) saturate(160%) !important;
+    -webkit-backdrop-filter: blur(8px) saturate(160%) !important;
+  }
+  /* ตารางยาว: ไม่เบลอ ใช้พื้นทึบโปร่งเล็กน้อยแทน */
+  [data-testid="stDataFrame"], .stTable {
+    background: rgba(8, 22, 40, 0.55) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+</style>"""
+
 if st.session_state.role == ROLE_ADMIN:
+    if not IS_MOBILE:
+        st.markdown(ADMIN_LIQUID_GLASS_CSS, unsafe_allow_html=True)
     ADMIN_NAV_ITEMS = [
         "📊 1. ภาพรวมระบบ (Overview)",
         "🛠️ 2. คลังอุปกรณ์ช่าง & สระว่ายน้ำ",
