@@ -4682,15 +4682,22 @@ def render_admin_alerts():
     ]
     if offline_water_nodes:
         system_alert_messages.append("จุดตรวจวัดน้ำออฟไลน์: " + ", ".join(offline_water_nodes))
-    # เบรกเกอร์เปิด/ปิดไม่ตรงเวลา (ผลตรวจวันนี้จาก tuya_breaker.run_breaker_checks)
-    for b in db.breaker_alert_log.find({"date": get_now_th().strftime("%Y-%m-%d"), "status": {"$in": ["alerted", "send_failed"]}}).sort("_id", 1):
-        hm, _, _, want_on = tuya_breaker.BREAKER_CHECKS.get(b.get("event"), ("-", "", "", True))
-        what = "ยังไม่ได้เปิดเบรกเกอร์" if want_on else "ยังไม่ได้ปิดเบรกเกอร์"
-        system_alert_messages.append(f"⚡ {what} (ตรวจเวลา {hm} น. วัดได้ {b.get('watt')} W) · ผู้รับผิดชอบ: {b.get('shift')} ({b.get('techs')})")
-    if system_alert_messages:
-        with st.expander(f"🔔 การแจ้งเตือนระบบ ({len(system_alert_messages)})", expanded=True):
+    # เบรกเกอร์เปิด/ปิดไม่ตรงเวลา (ผลตรวจวันนี้จาก tuya_breaker.run_breaker_checks) ที่ยังไม่มีคนกดตกลง
+    breaker_alerts = list(db.breaker_alert_log.find({"date": get_now_th().strftime("%Y-%m-%d"), "status": {"$in": ["alerted", "send_failed"]},
+                                                     "acked_at": {"$exists": False}}).sort("_id", 1))
+    if system_alert_messages or breaker_alerts:
+        with st.expander(f"🔔 การแจ้งเตือนระบบ ({len(system_alert_messages) + len(breaker_alerts)})", expanded=True):
             for alert_message in system_alert_messages:
                 st.warning(alert_message)
+            for b in breaker_alerts:
+                hm, _, _, want_on = tuya_breaker.BREAKER_CHECKS.get(b.get("event"), ("-", "", "", True))
+                what = "ยังไม่ได้เปิดเบรกเกอร์" if want_on else "ยังไม่ได้ปิดเบรกเกอร์"
+                col_msg, col_ok = st.columns([6, 1])
+                col_msg.warning(f"⚡ {what} (ตรวจเวลา {hm} น. วัดได้ {b.get('watt')} W) · ผู้รับผิดชอบ: {b.get('shift')} ({b.get('techs')})")
+                # กดตกลงเมื่อเปิด/ปิดเรียบร้อยแล้ว -> ซ่อนคำเตือนนี้ (สถานะ LINE เดิมยังเก็บไว้)
+                if col_ok.button("✅ ตกลง", key=f"breaker_ack_{b['_id']}", use_container_width=True):
+                    db.breaker_alert_log.update_one({"_id": b["_id"]}, {"$set": {"acked_at": get_now_str(), "acked_by": st.session_state.username}})
+                    st.rerun(scope="fragment")
 
 @live_fragment
 def render_overview_kpis(soc_disp, pv_disp):
