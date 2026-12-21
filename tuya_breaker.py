@@ -18,6 +18,7 @@ except ImportError:
     requests = None
 
 DEFAULT_ENDPOINT = "https://openapi-sg.iotbing.com"  # Data Center Singapore (เปลี่ยนได้ใน secrets: endpoint)
+BREAKER_NAME = "แอร์ล็อบบี้ส่วนกลาง"  # ชื่อที่แสดงในข้อความ LINE
 BREAKER_ON_WATT = 100.0  # กำลังไฟตั้งแต่ค่านี้ขึ้นไป = เปิดใช้งานอยู่
 BREAKER_LATE_LIMIT_SEC = 3600  # ตรวจช้ากว่าเวลากำหนดเกินนี้ จะไม่ย้อนส่งแจ้งเตือน (กันแจ้งเตือนข้อมูลเก่า)
 BREAKER_CHECKS = {  # เหตุการณ์: (เวลาตรวจ, กะที่รับผิดชอบ, ชื่อกะ, ต้องการให้เปิด?)
@@ -127,9 +128,8 @@ def run_breaker_checks(db, now, cfg, token, group_id, source="app"):
         names = ", ".join(n for n, _ in techs) or "-"
         if status is None:
             what = "ยังไม่ได้เปิดเบรกเกอร์" if want_on else "ยังไม่ได้ปิดเบรกเกอร์"
-            text = (f"⚡ แจ้งเตือนเบรกเกอร์\n{what} (เวลา {hm} น. วันที่ {day_str})\n"
-                    f"กำลังไฟขณะตรวจ {watt:g} W (เกณฑ์ {BREAKER_ON_WATT:g} W)\n"
-                    f"ผู้รับผิดชอบ: {shift_name} ({names})")
+            text = (f"⚡ แจ้งเตือนเบรกเกอร์\n{'ยังไม่ได้เปิด' if want_on else 'ยังไม่ได้ปิด'}{BREAKER_NAME} (วันที่ {day_str})\n"
+                    f"ผู้รับผิดชอบ: {names}")
             ok, info = send_line_message_obj({"type": "text", "text": text}, token, group_id)
             status, detail = ("alerted" if ok else "send_failed"), f"{what} {watt:g} W · LINE {info}"
         db.breaker_alert_log.update_one({"_id": log_key}, {"$set": {

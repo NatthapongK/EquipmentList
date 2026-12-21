@@ -6270,18 +6270,22 @@ if st.session_state.role == ROLE_ADMIN:
         with set_tab2:  # ตารางกะอยู่ใต้แท็บ 8.2 จัดการบัญชีช่างเท่านั้น
             st.markdown("---")
             st.markdown("#### 📅 ตารางกะช่าง & วันหยุดประจำสัปดาห์")
-            st.caption("ตั้งกะได้ทุกเมื่อ ค่าที่บันทึกจะมีผลตั้งแต่วันที่เลือก (ค่าเริ่มต้น = วันที่ 1 ของเดือนหน้า) ประวัติเดิมถูกเก็บไว้ให้ตรวจย้อนหลังได้")
+            st.caption("เปลี่ยนกะเดือนละ 2 รอบ: วันที่ 1-15 และ 16-สิ้นเดือน เลือกรอบที่จะตั้ง (รอบปัจจุบันมีผลตั้งแต่วันนี้) ประวัติเดิมถูกเก็บไว้ให้ตรวจย้อนหลังได้")
             _now_th = get_now_th()
-            _next_month_first = (_now_th.replace(day=28) + timedelta(days=4)).replace(day=1).date()
-            roster_eff = st.date_input("วันที่เริ่มใช้ตารางนี้", value=_next_month_first, key="roster_eff_date")
-            roster_eff_s = roster_eff.strftime("%Y-%m-%d")
-            if roster_eff_s < _now_th.strftime("%Y-%m-%d"):
-                st.error("วันที่เริ่มใช้ต้องเป็นวันนี้หรืออนาคต")
+            # รอบครึ่งเดือน: รอบปัจจุบัน + 3 รอบถัดไป -> (วันที่มีผล, ป้ายชื่อ)
+            _periods, _p = [], _now_th.date().replace(day=1 if _now_th.day <= 15 else 16)
+            for _i in range(4):
+                _p_end = _p.replace(day=15) if _p.day == 1 else (_p.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+                _eff = _now_th.date() if _i == 0 else _p
+                _periods.append((_eff.strftime("%Y-%m-%d"), f"{_p.day}-{_p_end.day}/{_p.month:02d}/{_p.year}" + (" (รอบปัจจุบัน มีผลตั้งแต่วันนี้)" if _i == 0 else "")))
+                _p = _p_end + timedelta(days=1)
+            roster_eff_s = st.selectbox("รอบกะที่จะตั้ง", [e for e, _ in _periods], index=1, key="roster_period",
+                                        format_func=dict(_periods).get)
             tech_roster_df = get_tech_users_df()
             if tech_roster_df.empty:
                 st.info("ยังไม่มีบัญชีช่าง กรุณาเพิ่มบัญชีช่างก่อนตั้งกะ")
             else:
-                cur_roster = get_roster_on(_now_th.strftime("%Y-%m-%d"))
+                cur_roster = get_roster_on(roster_eff_s)  # แสดง/เทียบกับตารางของรอบที่เลือก
                 shift_labels = {"": "ไม่กำหนดกะ"}
                 shift_labels.update({k: f"{v[0]} {v[1]}-{v[2]} น." for k, v in SHIFT_WINDOWS.items()})
                 off_labels = {"": "ไม่มีวันหยุดประจำ"}
@@ -6307,7 +6311,7 @@ if st.session_state.role == ROLE_ADMIN:
                         "LINE userId (ไม่บังคับ)": st.column_config.TextColumn("LINE userId (ไม่บังคับ)", help="userId ของช่าง ใช้ส่งข้อความส่วนตัวถึงช่าง (ช่างต้องเป็นเพื่อนกับ OA) ดูได้จาก webhook.site หลังพิมพ์ในกลุ่ม"),
                     },
                 )
-                if st.button("💾 บันทึกตารางกะและวันหยุด", type="primary", key="save_roster", disabled=roster_eff_s < _now_th.strftime("%Y-%m-%d")):
+                if st.button("💾 บันทึกตารางกะและวันหยุด", type="primary", key="save_roster"):
                     inv_shift = {v: k for k, v in shift_labels.items()}
                     inv_off = {v: k for k, v in off_labels.items()}
                     changed = 0
