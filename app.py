@@ -4722,11 +4722,18 @@ def render_daily_roster_section():
     df = pd.DataFrame.from_dict(grid, orient="index")
     df.index.name = "ช่าง"
     options = sorted(set(ROSTER_CODES) | set(df.values.ravel()), key=lambda c: (c not in ROSTER_CODES, ROSTER_CODES.index(c) if c in ROSTER_CODES else 0, c))
-    st.dataframe(df.style.map(roster_cell_style), use_container_width=True)
+    # คอลัมน์วันที่แคบ ให้เห็นครบทั้งเดือนบนจอคอมโดยไม่ต้องเลื่อนแนวนอน
+    st.dataframe(df.style.map(roster_cell_style), use_container_width=True,
+                 column_config={c: st.column_config.Column(c, width=30) for c in df.columns})
     with st.expander("✏️ แก้ไขตารางเดือนนี้"):
-        st.caption("กดที่ช่องเพื่อเปลี่ยนรหัส แล้วกดบันทึก (ช่องว่าง = ลบ)")
-        edited = st.data_editor(df, use_container_width=True, key=f"roster_month_editor_{sel}", disabled=["_index"],
-                                column_config={c: st.column_config.SelectboxColumn(c, options=options, width="small") for c in df.columns})
+        st.caption("กดที่ช่องเพื่อเปลี่ยนรหัส แล้วกดบันทึก (ช่องว่าง = ลบ) · แบ่งเป็น 2 ช่วงให้เห็นครบทุกวัน")
+        halves = []
+        for lo, hi in ((1, 15), (16, ndays)):  # ช่องแก้ไขกว้างกว่า (มีไอคอน) จึงแยกครึ่งเดือน
+            cols = [str(d) for d in range(lo, hi + 1)]
+            st.markdown(f"วันที่ {lo}-{hi}")
+            halves.append(st.data_editor(df[cols], use_container_width=True, key=f"roster_month_editor_{sel}_{lo}", disabled=["_index"],
+                                         column_config={c: st.column_config.SelectboxColumn(c, options=options, width=52) for c in cols}))
+        edited = pd.concat(halves, axis=1)
         save_month = st.button("💾 บันทึกการแก้ไขตารางเดือนนี้", key="roster_month_save")
     if save_month:
         changed = 0
