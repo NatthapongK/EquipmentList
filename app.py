@@ -16,6 +16,7 @@ import hashlib
 import secrets
 import threading
 import gc
+import calendar
 from concurrent.futures import ThreadPoolExecutor
 from PIL import Image, ImageOps
 from bson import json_util
@@ -217,6 +218,7 @@ def init_mongo():
     database.transactions.create_index("borrow_request_id", unique=True, sparse=True)
     database.inspections.create_index("id")
     database.inspections.create_index("submission_key", unique=True, sparse=True)
+    database.tech_daily_roster.create_index("date")
     database.inspections.create_index([("category", 1), ("inspection_date", 1)])  # นับรอบตรวจต่อวัน
     database.inspections.create_index("inspection_date")  # ตรวจการส่งผลตามช่วงกะ
     database.defective_items.create_index("id")
@@ -307,7 +309,7 @@ def get_next_sequence(name):
 BACKUP_COLLECTIONS = [
     "items", "transactions", "inspections", "requisition_requests",
     "tech_users", "user_profiles", "settings", "audit_logs",
-    "defective_items", "tech_roster", "iot_logs",
+    "defective_items", "tech_roster", "iot_logs", "tech_daily_roster", "roster_name_map",
 ]
 # collection ที่ไฟล์สำรองรุ่นแรก (format_version 1) ต้องมี ส่วนที่เพิ่มทีหลังถ้าไม่มีในไฟล์จะไม่แตะข้อมูลเดิม
 BACKUP_REQUIRED_COLLECTIONS = [
@@ -966,6 +968,7 @@ class CentralIoTManager:
 # หมายเหตุ: เธรดนี้เริ่มครั้งเดียวต่อการบูตแอป แก้โค้ดส่วนนี้แล้วต้อง Reboot แอปจึงจะมีผล
 import shift_alerts
 import tuya_breaker
+import roster_excel
 from shift_alerts import SHIFT_WINDOWS, WEEKDAY_TH, notify_shift_alert, send_line_message_obj
 
 def get_roster_on(date_str):
@@ -4622,6 +4625,126 @@ def render_admin_hero():
     </div>
     """, unsafe_allow_html=True)
 
+# =====================================================================
+#  ตารางกะรายวัน: นำเข้าจาก Excel "ตารางกำหนดวันปฏิบัติงานล่วงหน้า" + ดู/แก้ไขรายเดือน
+# =====================================================================
+ROSTER_CODES = ["1", "2", "5", "6", "ช-บ", "บ-ด", "off", "นข", "สป.", "ก", "พ", "ช", "ข", "ป", "WFH", ""]
+ROSTER_SKIP = "— ไม่นำเข้า —"
+TH_MONTH_NAMES = {v: k for k, v in roster_excel.THAI_MONTHS.items()}
+
+def roster_month_label(ym):
+    y, m = int(ym[:4]), int(ym[5:7])
+    return f"{TH_MONTH_NAMES[m]} {y + 543}"
+
+def roster_cell_style(code):
+    """สีช่องตามรหัส (คล้ายไฟล์ Excel)"""
+    bg = {"1": "#BFDBFE", "2": "#BAE6FD", "5": "#FED7AA", "6": "#DDD6FE", "ช-บ": "#BBF7D0", "บ-ด": "#BBF7D0",
+          "off": "#E5E7EB", "นข": "#FECACA", "WFH": "#99F6E4"}.get(code, "#FEF08A" if code else "")
+    return f"background-color: {bg}; color: #0F172A;" if bg else ""
+
+def guess_roster_user(name, users):
+    """เดาบัญชีช่างจากชื่อในไฟล์: ชื่อเล่นในวงเล็บ หรือชื่อไลน์/username ที่อยู่ในชื่อ"""
+    nick = re.search(r"\(([^)]+)\)", name)
+    nick = nick.group(1).strip().lower() if nick else ""
+    low = name.lower()
+    for u in users:
+        keys = [k.strip().lower() for k in (u.get("username"), u.get("line_name")) if k and str(k).strip()]
+        if any(k == nick or k in low for k in keys):
+            return u["username"]
+    return None
+
+def render_daily_roster_section():
+    st.markdown("#### 📆 ตารางกะรายวัน (นำเข้า Excel / ดูและแก้ไข)")
+    st.caption("วันที่มีตารางรายวัน ระบบแจ้งเตือนกะและเบรกเกอร์จะใช้ตารางนี้แทนตารางกะแบบรอบด้านบน · "
+               "รหัส 1, 2 = กะเช้า · 5 = กะบ่าย · 6 = กะดึก · ช-บ = เช้า+บ่าย · บ-ด = บ่าย+ดึก · รหัสอื่น (off, นข, ลา) = ไม่อยู่กะ")
+    users = list(db.tech_users.find({}, {"_id": 0, "username": 1, "line_name": 1}))
+    usernames = sorted(u["username"] for u in users)
+
+    up = st.file_uploader("อัปโหลดไฟล์ตารางกำหนดวันปฏิบัติงานล่วงหน้า (.xlsx)", type=["xlsx"], key="roster_xlsx")
+    if up is not None:
+        try:
+            months = roster_excel.parse_workbook(up)
+        except Exception as e:
+            st.error(f"อ่านไฟล์ไม่ได้: {type(e).__name__}")
+            months = []
+        if up and not months:
+            st.warning("ไม่พบชีตตารางกะในไฟล์ (ต้องมีแถว \"ประจำเดือน ... พ.ศ. ...\" และหัวตาราง \"ชื่อ-นามสกุล\" กับวันที่ 1..สิ้นเดือน)")
+        if months:
+            by_key = {f"{m['year']}-{m['month']:02d}": m for m in months}
+            picked = st.multiselect("เดือนที่จะนำเข้า", list(by_key), default=list(by_key),
+                                    format_func=lambda k: f"{roster_month_label(k)} (ชีต {by_key[k]['sheet']})", key="roster_xlsx_months")
+            names = sorted({p["name"] for k in picked for p in by_key[k]["people"]})
+            saved_map = {d["_id"]: d["username"] for d in db.roster_name_map.find()}
+            map_df = pd.DataFrame({"ชื่อในไฟล์": names,
+                                   "บัญชีช่าง": [(saved_map[n] or ROSTER_SKIP) if n in saved_map else (guess_roster_user(n, users) or ROSTER_SKIP) for n in names]})
+            st.markdown("**1) จับคู่ชื่อในไฟล์กับบัญชีช่าง** (ระบบจำไว้ใช้ครั้งต่อไป)")
+            map_edit = st.data_editor(map_df, hide_index=True, use_container_width=True, disabled=["ชื่อในไฟล์"], key="roster_map_editor",
+                                      column_config={"บัญชีช่าง": st.column_config.SelectboxColumn("บัญชีช่าง", options=[ROSTER_SKIP] + usernames, required=True)})
+            name_to_user = {r["ชื่อในไฟล์"]: r["บัญชีช่าง"] for _, r in map_edit.iterrows() if r["บัญชีช่าง"] in usernames}
+            dup = sorted({u for u in name_to_user.values() if list(name_to_user.values()).count(u) > 1})
+            if dup:
+                st.error("บัญชีช่างถูกจับคู่ซ้ำ: " + ", ".join(dup))
+            st.markdown("**2) ตรวจสอบก่อนบันทึก**")
+            for k in picked:
+                m = by_key[k]
+                rows = {name_to_user[p["name"]]: {str(d): c for d, c in p["codes"].items()} for p in m["people"] if p["name"] in name_to_user}
+                st.caption(f"{roster_month_label(k)} · นำเข้า {len(rows)} คน")
+                if rows:
+                    st.dataframe(pd.DataFrame.from_dict(rows, orient="index").style.map(roster_cell_style), use_container_width=True)
+            if st.button("📥 นำเข้าตารางกะ (แทนที่ข้อมูลเดิมของเดือนที่เลือก)", type="primary", key="roster_xlsx_save",
+                         disabled=bool(dup) or not name_to_user or not picked):
+                for n, u in zip(map_edit["ชื่อในไฟล์"], map_edit["บัญชีช่าง"]):
+                    db.roster_name_map.update_one({"_id": n}, {"$set": {"username": None if u == ROSTER_SKIP else u}}, upsert=True)
+                now_s, total = get_now_str(), 0
+                for k in picked:
+                    docs = [{"_id": f"{k}-{d:02d}|{name_to_user[p['name']]}", "date": f"{k}-{d:02d}", "username": name_to_user[p["name"]],
+                             "code": c, "source": "excel", "set_at": now_s}
+                            for p in by_key[k]["people"] if p["name"] in name_to_user for d, c in p["codes"].items()]
+                    db.tech_daily_roster.delete_many({"date": {"$regex": f"^{k}-"}})
+                    if docs:
+                        db.tech_daily_roster.insert_many(docs)
+                    total += len(docs)
+                log_audit("TECH_DAILY_ROSTER_IMPORT", "tech_daily_roster", detail=f"months {', '.join(picked)}, {total} cells")
+                done(f"นำเข้าแล้ว {len(picked)} เดือน ({total} ช่อง)")
+
+    months_avail = sorted({d[:7] for d in db.tech_daily_roster.distinct("date")})
+    if not months_avail:
+        st.info("ยังไม่มีตารางกะรายวัน อัปโหลดไฟล์ Excel ด้านบนเพื่อเริ่มใช้")
+        return
+    this_month = get_now_th().strftime("%Y-%m")
+    sel = st.selectbox("ดูตารางกะเดือน", months_avail, index=months_avail.index(this_month) if this_month in months_avail else len(months_avail) - 1,
+                       format_func=roster_month_label, key="roster_view_month")
+    docs = list(db.tech_daily_roster.find({"date": {"$regex": f"^{sel}-"}}, {"_id": 0, "date": 1, "username": 1, "code": 1}))
+    ndays = calendar.monthrange(int(sel[:4]), int(sel[5:7]))[1]
+    grid = {u: {str(d): "" for d in range(1, ndays + 1)} for u in sorted({d["username"] for d in docs})}
+    for d in docs:
+        grid[d["username"]][str(int(d["date"][8:10]))] = d.get("code", "")
+    df = pd.DataFrame.from_dict(grid, orient="index")
+    df.index.name = "ช่าง"
+    options = sorted(set(ROSTER_CODES) | set(df.values.ravel()), key=lambda c: (c not in ROSTER_CODES, ROSTER_CODES.index(c) if c in ROSTER_CODES else 0, c))
+    st.dataframe(df.style.map(roster_cell_style), use_container_width=True)
+    with st.expander("✏️ แก้ไขตารางเดือนนี้"):
+        st.caption("กดที่ช่องเพื่อเปลี่ยนรหัส แล้วกดบันทึก (ช่องว่าง = ลบ)")
+        edited = st.data_editor(df, use_container_width=True, key=f"roster_month_editor_{sel}", disabled=["_index"],
+                                column_config={c: st.column_config.SelectboxColumn(c, options=options, width="small") for c in df.columns})
+        save_month = st.button("💾 บันทึกการแก้ไขตารางเดือนนี้", key="roster_month_save")
+    if save_month:
+        changed = 0
+        for u in df.index:
+            for c in df.columns:
+                old, new = df.at[u, c], edited.at[u, c] or ""
+                if new == old:
+                    continue
+                date_s = f"{sel}-{int(c):02d}"
+                if new:
+                    db.tech_daily_roster.update_one({"_id": f"{date_s}|{u}"}, {"$set": {"date": date_s, "username": u, "code": new,
+                                                                                      "source": "edit", "set_at": get_now_str()}}, upsert=True)
+                else:
+                    db.tech_daily_roster.delete_one({"_id": f"{date_s}|{u}"})
+                changed += 1
+        log_audit("TECH_DAILY_ROSTER_EDIT", "tech_daily_roster", detail=f"{sel}, changed {changed} cells")
+        done(f"บันทึกแล้ว {changed} ช่อง")
+
 @st.cache_data(ttl=60, show_spinner=False)
 def get_breaker_status():
     """ค่าเบรกเกอร์จาก Tuya Cloud (แคช 60 วินาที ประหยัดโควต้า API) คืน (ผลแปลงค่า, ข้อความ error)"""
@@ -6397,6 +6520,9 @@ if st.session_state.role == ROLE_ADMIN:
                             st.success(f"ส่งทดสอบแล้ว · {_sum}")
                         else:
                             st.error(f"ส่งไม่สำเร็จ · {_sum}")
+
+            st.markdown("---")
+            render_daily_roster_section()
 
         with set_tab3:
             st.markdown("#### 📡 ตั้งค่าการเชื่อมต่อ HiveMQ Cloud และ LINE OA")

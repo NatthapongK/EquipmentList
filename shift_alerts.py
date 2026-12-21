@@ -79,10 +79,26 @@ def notify_shift_alert(label, s_hm, e_hm, today, techs, token, group_id, title="
     return ("alerted" if ok_g else "send_failed"), summary
 
 
+# รหัสกะรายวันจากไฟล์ Excel -> กะของระบบแจ้งเตือน ("1" เช้า, "2" บ่าย, "3" ดึก) รหัสอื่น (off, ลา, นข ...) = ไม่อยู่กะ
+DAILY_CODE_SHIFTS = {
+    "1": ("1",),        # 08-17
+    "2": ("1",),        # 09-18 นับเป็นกะเช้า
+    "5": ("2",),        # 14-23
+    "6": ("3",),        # 23-08
+    "ช-บ": ("1", "2"),  # OT 08-23
+    "บ-ด": ("2", "3"),  # OT 14-08
+}
+
+
 def on_duty_techs(db, shift_key, date_str, weekday):
-    """ช่างที่อยู่กะนี้ในวันนั้น (ไม่รวมคนที่หยุดประจำสัปดาห์วันนั้น) พร้อมข้อมูลไลน์"""
-    roster = get_roster_on(db, date_str)
+    """ช่างที่อยู่กะนี้ในวันนั้น (ไม่รวมคนที่หยุดประจำสัปดาห์วันนั้น) พร้อมข้อมูลไลน์
+    ถ้าวันนั้นมีตารางกะรายวัน (นำเข้าจาก Excel) ใช้ตารางนั้น ไม่งั้นใช้ตารางกะแบบรอบ (tech_roster)"""
     info = {d["username"]: d for d in db.tech_users.find({}, {"_id": 0, "username": 1, "line_name": 1, "line_user_id": 1})}
+    daily = list(db.tech_daily_roster.find({"date": date_str}, {"_id": 0, "username": 1, "code": 1}))
+    if daily:
+        users = sorted(d["username"] for d in daily if shift_key in DAILY_CODE_SHIFTS.get(d.get("code"), ()))
+        return [(info[u].get("line_name") or u, info[u].get("line_user_id") or "") for u in users if u in info]
+    roster = get_roster_on(db, date_str)
     out = []
     for u in sorted(roster):
         r = roster[u]
