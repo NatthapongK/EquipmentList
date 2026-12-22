@@ -128,7 +128,7 @@ def run_breaker_checks(db, now, cfg, token, group_id, source="app"):
         names = ", ".join(n for n, _ in techs) or "-"
         if status is None:
             what = "ยังไม่ได้เปิดเบรกเกอร์" if want_on else "ยังไม่ได้ปิดเบรกเกอร์"
-            text = (f"⚡ แจ้งเตือนเบรกเกอร์\n{'ยังไม่ได้เปิด' if want_on else 'ยังไม่ได้ปิด'}{BREAKER_NAME} (วันที่ {day_str})\n"
+            text = (f"⚡ แจ้งเตือน{'ยังไม่ได้เปิด' if want_on else 'ยังไม่ได้ปิด'}{BREAKER_NAME} (วันที่ {day_str})\n"
                     f"ผู้รับผิดชอบ: {names}")
             ok, info = send_line_message_obj({"type": "text", "text": text}, token, group_id)
             status, detail = ("alerted" if ok else "send_failed"), f"{what} {watt:g} W · LINE {info}"
