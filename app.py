@@ -1113,9 +1113,11 @@ def get_pending_reqs():
 
 @st.cache_data(ttl=15, show_spinner=False)
 def get_inspection_count(category, today_str):
-    # ใช้ช่วงสตริง (ขึ้นต้นด้วยวันที่) แทน $regex เพื่อให้ใช้ index (category, inspection_date) ได้
+    # ใช้ช่วงสตริงแทน $regex เพื่อให้ใช้ index (category, inspection_date) ได้
+    # วันรอบตรวจ = 01:00 ถึง 00:59 ของวันถัดไป (กะดึกตรวจหลังเที่ยงคืนยังนับเป็นรอบของวันที่เริ่มกะ)
+    next_day = (datetime.strptime(today_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
     return db.inspections.count_documents({"category": category,
-                                           "inspection_date": {"$gte": today_str, "$lt": today_str + "\uffff"}})
+                                           "inspection_date": {"$gte": f"{today_str} 01:00:00", "$lt": f"{next_day} 01:00:00"}})
 
 @st.cache_data(ttl=30, show_spinner=False)
 def get_tx_history(limit=5000):
@@ -1193,7 +1195,7 @@ def _shift_alert_rows():
                   "send_failed": "❌ ส่งไลน์ไม่สำเร็จ", "skipped_late": "⏭️ ข้าม (เกินเวลา)",
                   "checking": "⏳ กำลังตรวจ / ค้าง"}
     _now_h = get_now_th()
-    _today_h = _now_h.strftime("%Y-%m-%d")
+    _today_h = shift_alerts.inspection_day(_now_h)  # 00:00-00:59 ยังแสดงช่วงของเมื่อวาน (กะดึก)
     _now_hs = _now_h.strftime("%Y-%m-%d %H:%M:%S")
     _logged = {d.get("key") for d in db.shift_alert_log.find({"date": _today_h}, {"_id": 0, "key": 1})}
     _live_rows = []
@@ -1201,7 +1203,7 @@ def _shift_alert_rows():
     for _k, (_lbl, _s_hm, _e_hm) in SHIFT_WINDOWS.items():
         if f"{_today_h}|{_k}" in _logged:
             continue
-        _w_start, _w_end = f"{_today_h} {_s_hm}:00", f"{_today_h} {_e_hm}:59"
+        _w_start, _w_end = shift_alerts.window_bounds(_today_h, _s_hm, _e_hm)
         if _now_hs < _w_start:
             _live_st, _live_detail = "🕒 ยังไม่ถึงช่วง", f"เริ่มส่งผลตรวจได้ {_s_hm} น."
         else:
@@ -4322,7 +4324,7 @@ def get_photo_thumb(uploaded_file):
 
 @_fragment
 def _render_tech_inspection_tab(tech_category_choice):
-    today_str = get_now_str("%Y-%m-%d")
+    today_str = shift_alerts.inspection_day(get_now_th())  # ก่อน 01:00 ยังเป็นรอบของเมื่อวาน
 
     if tech_category_choice == "🔧 หมวดอุปกรณ์ช่าง":
         st.markdown("### 🔧 หมวดอุปกรณ์ช่าง")
