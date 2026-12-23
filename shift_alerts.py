@@ -25,11 +25,23 @@ TZ_TH = timezone(timedelta(hours=7))
 SHIFT_WINDOWS = {  # กะ: (ชื่อกะ, เวลาเริ่มช่วงส่งผลตรวจ, เวลาสิ้นสุดช่วงส่งผลตรวจ)
     "1": ("กะ 1 (เช้า)", "08:00", "10:00"),
     "2": ("กะ 2 (บ่าย)", "14:00", "16:00"),
-    "3": ("กะ 3 (ดึก)", "23:00", "23:59"),
+    "3": ("กะ 3 (ดึก)", "23:00", "00:59"),  # ข้ามเที่ยงคืน: ตรวจได้ถึง 00:59 ของวันถัดไป ยังนับเป็นรอบของวันที่เริ่มกะ
 }
+INSPECTION_DAY_ROLLOVER = timedelta(hours=1)  # ผลตรวจ 00:00-00:59 นับเป็นของวันก่อนหน้า (กะดึก รอบ 3)
 WEEKDAY_TH = ["จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์"]
 SHIFT_ALERT_LATE_LIMIT_SEC = 3 * 3600  # ตรวจช้ากว่าสิ้นสุดช่วงเกินนี้ จะไม่ย้อนส่งแจ้งเตือนเก่า (แต่บันทึกว่าข้าม)
 SHIFT_CHECK_DELAY_SEC = 30  # รอหลังสิ้นสุดช่วงเล็กน้อย เผื่อผลตรวจที่ส่งวินาทีสุดท้าย
+
+
+def inspection_day(now):
+    """วันที่ของรอบตรวจ: ก่อน 01:00 ยังนับเป็นวันก่อนหน้า"""
+    return (now - INSPECTION_DAY_ROLLOVER).strftime("%Y-%m-%d")
+
+
+def window_bounds(day_str, s_hm, e_hm):
+    """ช่วงส่งผลตรวจของกะในวันนั้น (เริ่ม, สิ้นสุด) เป็นสตริง ถ้าเวลาสิ้นสุดน้อยกว่าเวลาเริ่ม = สิ้นสุดวันถัดไป"""
+    end_day = day_str if e_hm >= s_hm else (datetime.strptime(day_str, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    return f"{day_str} {s_hm}:00", f"{end_day} {e_hm}:59"
 
 
 def get_roster_on(db, date_str):
@@ -122,7 +134,7 @@ def _claim_window(db, log_key, day_str, shift_key, at_str, source):
 
 def run_shift_checks(db, now, token, group_id, source="app"):
     """ตรวจทุกช่วงส่งผลตรวจ: ถึงเวลาสิ้นสุดแล้วยังไม่มีผลตรวจ -> แจ้งช่างกะนั้นเข้ากลุ่มไลน์ (ครั้งเดียวต่อช่วง)
-    ตรวจทั้งเมื่อวานและวันนี้ เพราะช่วงที่จบ 23:59 จะถึงเวลาตรวจหลังเที่ยงคืน (กลายเป็นวันถัดไปแล้ว)
+    ตรวจทั้งเมื่อวานและวันนี้ เพราะช่วงกะดึก (จบ 00:59 วันถัดไป) จะถึงเวลาตรวจหลังเที่ยงคืน (กลายเป็นวันถัดไปแล้ว)
     คืนรายการ (วันที่, กะ, สถานะ) ของช่วงที่ตรวจในรอบนี้"""
     now = now.astimezone(TZ_TH)
     at_str = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -132,7 +144,8 @@ def run_shift_checks(db, now, token, group_id, source="app"):
         day_str = day.strftime("%Y-%m-%d")
         weekday = day.weekday()
         for key, (label, s_hm, e_hm) in SHIFT_WINDOWS.items():
-            end_dt = datetime.strptime(f"{day_str} {e_hm}:59", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_TH)
+            start_s, end_s = window_bounds(day_str, s_hm, e_hm)
+            end_dt = datetime.strptime(end_s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ_TH)
             if now < end_dt + timedelta(seconds=SHIFT_CHECK_DELAY_SEC):
                 continue  # ยังไม่ถึงเวลาตรวจ
             log_key = f"{day_str}|{key}"
@@ -143,7 +156,7 @@ def run_shift_checks(db, now, token, group_id, source="app"):
                 if too_late:
                     # เดิมช่วงของเมื่อวานที่เลยกำหนดจะถูกข้ามเงียบ ๆ ไม่มีบันทึก ตอนนี้บันทึกไว้ให้เห็นว่าพลาด
                     status, detail = "skipped_late", "ไม่มีการตรวจภายใน 3 ชม. หลังสิ้นสุดช่วง (ระบบหลับหรือหยุดทำงาน) จึงไม่ย้อนส่ง"
-                elif db.inspections.count_documents({"inspection_date": {"$gte": f"{day_str} {s_hm}:00", "$lte": f"{day_str} {e_hm}:59"}}):
+                elif db.inspections.count_documents({"inspection_date": {"$gte": start_s, "$lte": end_s}}):
                     status, detail = "ok", "มีการส่งผลตรวจในช่วงเวลาแล้ว"
                 else:
                     tagged = on_duty_techs(db, key, day_str, weekday)
