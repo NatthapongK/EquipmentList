@@ -1605,7 +1605,7 @@ body{background:transparent;color:#f1f5f9;padding:2px;}
   <div class="card" style="--ac:#fbbf24;animation-delay:.12s"><div class="ttl" id="gt1"></div><div class="box g"><canvas id="g1"></canvas><div class="gv"><b id="gn1"></b><span id="gs1"></span></div></div></div>
   <div class="card" style="--ac:#22d3ee;animation-delay:.19s"><div class="ttl" id="gt2"></div><div class="box g"><canvas id="g2"></canvas><div class="gv"><b id="gn2"></b><span id="gs2"></span></div></div></div>
 </div>
-<div class="row r1"><div class="card" style="--ac:#fbbf24;animation-delay:.26s"><div class="ttl">POWER FLOW · กำลังไฟจากแผงโซลาร์ เทียบกับโหลดใช้งาน (W)</div><div class="box"><canvas id="c1"></canvas></div></div></div>
+<div class="row r1"><div class="card" style="--ac:#fbbf24;animation-delay:.26s"><div class="ttl" id="t1"></div><div class="box"><canvas id="c1"></canvas></div></div></div>
 <div class="row r2">
   <div class="card" style="--ac:#a78bfa;animation-delay:.33s"><div class="ttl">BATTERY · แรงดันแบตเตอรี่ (V) และ SOC (%)</div><div class="box"><canvas id="c2"></canvas></div></div>
   <div class="card" style="--ac:#22d3ee;animation-delay:.40s"><div class="ttl" id="t3"></div><div class="box"><canvas id="c3"></canvas></div></div>
@@ -1633,10 +1633,16 @@ S.gauges.forEach((g,i)=>{
 });
 const xs={ticks:{color:'#94a3b8',maxRotation:0,autoSkip:true,maxTicksLimit:10},grid:grid};
 const ctx1=document.getElementById('c1').getContext('2d');
+document.getElementById('t1').textContent=S.flowTitle;
+// โหลดแยกตามแหล่งไฟ (พื้นที่ซ้อนกัน) + เส้น PV และเส้นโหลดรวม
+const area=(lbl,dat,c)=>({label:lbl,data:dat,borderColor:c,backgroundColor:c.replace('1)','.45)'),fill:'stack',stack:'src',tension:.3,pointRadius:0,pointHoverRadius:4,borderWidth:1,yAxisID:'y'});
 new Chart(ctx1,{type:'line',data:{labels:S.labels,datasets:[
-  {label:'PV Power (W)',data:S.pv,borderColor:'rgba(251,191,36,1)',backgroundColor:grad(ctx1,'rgba(251,191,36,1)','.55','.02'),fill:true,tension:.38,pointRadius:0,pointHoverRadius:5,borderWidth:2.5},
-  {label:'Load (W)',data:S.load,borderColor:'rgba(34,211,238,1)',backgroundColor:grad(ctx1,'rgba(34,211,238,1)','.30','.02'),fill:true,tension:.38,pointRadius:0,pointHoverRadius:5,borderWidth:2.5}]},
-  options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:leg,tooltip:tip},scales:{x:xs,y:{beginAtZero:true,ticks:{color:'#94a3b8'},grid:grid}}}});
+  area('โหลดจากแผงโซลาร์ (W)',S.ldSolar,'rgba(52,211,153,1)'),
+  area('โหลดจากแบตเตอรี่ (W)',S.ldBatt,'rgba(167,139,250,1)'),
+  area('โหลดจากการไฟฟ้า (W)',S.ldGrid,'rgba(248,113,113,1)'),
+  {label:'PV Power (W)',data:S.pv,borderColor:'rgba(251,191,36,1)',backgroundColor:'transparent',fill:false,stack:'pv',tension:.38,pointRadius:0,pointHoverRadius:5,borderWidth:2.5,borderDash:[6,4],yAxisID:'y'},
+  {label:'Load (W)',data:S.load,borderColor:'rgba(34,211,238,1)',backgroundColor:'transparent',fill:false,stack:'ld',tension:.38,pointRadius:0,pointHoverRadius:5,borderWidth:2,yAxisID:'y'}]},
+  options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},plugins:{legend:leg,tooltip:tip},scales:{x:xs,y:{stacked:true,beginAtZero:true,ticks:{color:'#94a3b8'},grid:grid}}}});
 new Chart(document.getElementById('c2'),{type:'line',data:{labels:S.labels,datasets:[
   {label:'Vbat (V)',data:S.vbat,borderColor:'#a78bfa',backgroundColor:'rgba(167,139,250,.15)',fill:true,tension:.35,pointRadius:0,pointHoverRadius:5,borderWidth:2.5,yAxisID:'y'},
   {label:'SOC (%)',data:S.soc,borderColor:'#34d399',stepped:true,pointRadius:0,borderWidth:2.5,yAxisID:'y1'}]},
@@ -1687,6 +1693,19 @@ def render_solar_dashboard(d_all):
     e_surplus = (np.maximum(pv_avg - ld_avg, 0) * dt_h).where(ok, 0).fillna(0) / 1000
     e_deficit = (np.maximum(ld_avg - pv_avg, 0) * dt_h).where(ok, 0).fillna(0) / 1000
     tot_pv, tot_ld = float(e_pv.sum()), float(e_ld.sum())
+
+    # ---- แยกโหลดแต่ละจุดตามแหล่งไฟ: แผงโซลาร์ / แบตเตอรี่ / การไฟฟ้า ----
+    ld_solar = np.minimum(d["pv"], d["load"]).clip(lower=0)
+    need = (d["load"] - ld_solar).clip(lower=0)  # ส่วนที่แผงจ่ายไม่พอ
+    has_grid = "grid" in d.columns and d["grid"].notna().any()
+    if has_grid:  # มีค่า Grid In จากอินเวอร์เตอร์: ส่วนขาดใช้ไฟการไฟฟ้าก่อน ที่เหลือมาจากแบต
+        ld_grid = np.minimum(d["grid"].fillna(0).clip(lower=0), need)
+    else:  # ไม่มีค่า Grid: ประมาณจากสถานะแบต หรือแนวโน้มแรงดันแบต (แบตลดลง = จ่ายจากแบต)
+        st_txt = d["status"].astype(str) if "status" in d.columns else pd.Series("", index=d.index)
+        vb_trend = d["vbat"].rolling(5, min_periods=2).mean().diff()
+        from_batt = st_txt.str.contains("DISCH") | (~st_txt.str.contains("CHARG") & (vb_trend.fillna(0) < 0))
+        ld_grid = need.where(~from_batt, 0)
+    ld_batt = (need - ld_grid).clip(lower=0)
     coverage = (float(e_direct.sum()) / tot_ld * 100) if tot_ld > 0 else 0.0
 
     i_pk = int(d["pv"].idxmax())
@@ -1719,6 +1738,11 @@ def render_solar_dashboard(d_all):
     spec = {
         "labels": labels,
         "pv": [round(float(v), 1) for v in g["pv"]], "load": [round(float(v), 1) for v in g["load"]],
+        "ldSolar": [round(float(v), 1) for v in ld_solar.loc[g.index]],
+        "ldBatt": [round(float(v), 1) for v in ld_batt.loc[g.index]],
+        "ldGrid": [round(float(v), 1) for v in ld_grid.loc[g.index]],
+        "flowTitle": "POWER FLOW · โหลดใช้งานแยกตามแหล่งไฟ (แผงโซลาร์ / แบตเตอรี่ / การไฟฟ้า) เทียบกับกำลังแผง (W)"
+                     + ("" if has_grid else " · ไม่มีค่า Grid ในชีต: แบต/การไฟฟ้าเป็นค่าประมาณจากแรงดันแบต"),
         "vbat": [round(float(v), 2) for v in g["vbat"]], "soc": [round(float(v), 0) for v in g["soc"]],
         "vmin": round(float(d["vbat"].min()) - 0.3, 1), "vmax": round(float(d["vbat"].max()) + 0.3, 1),
         "hours": [f"{h:02d}:00" for h in hours_idx],
