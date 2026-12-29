@@ -11,6 +11,7 @@ from datetime import datetime
 
 import pymongo
 
+import pump_idle_alerts
 import shift_alerts
 import tuya_breaker
 
@@ -45,7 +46,15 @@ def main():
         return 1
     for day_str, event, status in breaker_done:
         print(f"{day_str} breaker {event}: {status}")
-    done = done + breaker_done
+    try:
+        idle_done = pump_idle_alerts.run_pump_idle_checks(db, datetime.now(shift_alerts.TZ_TH), token, group_id,
+                                                          source="github-actions")
+    except Exception as e:
+        print(f"Pump idle check failed: {type(e).__name__}")
+        return 1
+    for site, status in idle_done:
+        print(f"pump idle {site}: {status}")
+    done = done + breaker_done + [("", site, status) for site, status in idle_done]
     if not done:
         print("Nothing due.")
     # คืนค่าล้มเหลวเมื่อส่ง LINE ไม่สำเร็จ ให้ GitHub ส่งอีเมลแจ้งเจ้าของ repo

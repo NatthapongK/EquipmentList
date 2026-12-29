@@ -975,6 +975,7 @@ class CentralIoTManager:
 import shift_alerts
 import tuya_breaker
 import roster_excel
+import pump_idle_alerts
 from shift_alerts import SHIFT_WINDOWS, WEEKDAY_TH, notify_shift_alert, send_line_message_obj
 
 def get_roster_on(date_str):
@@ -994,6 +995,10 @@ def shift_alert_loop(token, group_id, mgr, tuya_cfg=None):
             pass
         try:  # ตรวจเวลาเปิด/ปิดเบรกเกอร์ (10:05 / 22:26)
             tuya_breaker.run_breaker_checks(db, get_now_th(), tuya_cfg, token, group_id, source="app")
+        except Exception:
+            pass
+        try:  # ปั๊ม Transfer อาคาร A-D ไม่เดินเลยครบ 1 ชม. -> แจ้งกลุ่ม + ช่างกะนั้น
+            pump_idle_alerts.run_pump_idle_checks(db, get_now_th(), token, group_id, source="app")
         except Exception:
             pass
 
