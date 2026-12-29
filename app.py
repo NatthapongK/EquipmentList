@@ -532,7 +532,8 @@ def ct_notify_line(pid, kind, amp, now_ts):
         return
     _ct_line_last[pid] = now_ts
     p = CT_PUMPS[pid]
-    msg = (f"⚡ แจ้งเตือนกระแสปั๊มน้ำผิดปกติ\n{p['site']} ปั๊มน้ำตัวที่ {p['ch']}\n"
+    place = f"ห้องปั๊มน้ำอาคาร {p['site_key']}" if p["site_key"] in ("A", "B", "C", "D") else p["site"]
+    msg = (f"⚡ แจ้งเตือนกระแสปั๊มน้ำผิดปกติ {place} ปั๊มน้ำตัวที่ {p['ch']}\n"
            f"{'กระแสต่ำผิดปกติ อาจเดินตัวเปล่า (น้ำไม่มา)' if kind == 'lo' else 'กระแสสูงเกินเกณฑ์ อาจโหลดเกิน'}\n"
            f"ตอนนี้ {amp:.1f} A · เกณฑ์ปกติ {p['lo']:.1f}–{p['hi']:.1f} A\n"
            f"เวลา {datetime.fromtimestamp(now_ts, TZ_TH).strftime('%d/%m/%Y %H:%M')} น.")
