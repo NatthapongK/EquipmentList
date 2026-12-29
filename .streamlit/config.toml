@@ -2,3 +2,6 @@
 toolbarMode = "viewer"
 [server]
 enableStaticServing = true
+
+[theme]
+base = "dark"
