@@ -2736,6 +2736,19 @@ section[data-testid="stSidebar"] {
 [data-baseweb="popover"] li:hover, [data-baseweb="popover"] li[aria-selected="true"] { background: rgba(56, 189, 248, 0.18) !important; }
 /* ป้ายชื่อช่องกรอก */
 .stApp label, .stApp [data-testid="stWidgetLabel"] p { color: #E2E8F0 !important; }
+/* Streamlit รุ่นใหม่: กล่องช่องกรอกไม่มี data-baseweb แล้ว ธีมสว่างจึงทาพื้นขาวทับ -> บังคับพื้นเข้ม */
+.stApp [data-testid="stTextInputRootElement"], .stApp [data-testid="stNumberInputContainer"],
+.stApp [data-testid="stTextAreaRootElement"], .stApp [data-testid="stDateInputField"],
+.stApp [data-testid="stSelectbox"] > div > div {
+  background-color: rgba(12, 30, 52, 0.85) !important;
+}
+.stApp [data-testid="stNumberInputContainer"] button { background: transparent !important; }
+/* กล่องแจ้งเตือน (error/warning/info/success): ธีมสว่างทำพื้นสีอ่อน แต่ตัวอักษรถูกบังคับเป็นสีขาว */
+.stApp [data-testid="stAlertContainer"] { background-color: rgba(12, 30, 52, 0.85) !important; }
+.stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentError"]) { background-color: rgba(127, 29, 29, 0.55) !important; }
+.stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) { background-color: rgba(120, 83, 9, 0.55) !important; }
+.stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentInfo"]) { background-color: rgba(30, 64, 140, 0.55) !important; }
+.stApp [data-testid="stAlertContainer"]:has([data-testid="stAlertContentSuccess"]) { background-color: rgba(6, 78, 59, 0.55) !important; }
 
 /* =================================================================
    MOTION LAYER - อนิเมชั่นเบาๆ ทั้งแอป (CSS ล้วน ไม่รีเฟรชอัตโนมัติ)
