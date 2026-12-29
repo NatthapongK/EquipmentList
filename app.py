@@ -488,12 +488,12 @@ CT_TYPES = {"tr": (5.0, 11.0, 16.0), "pu": (3.2, 5.0, 10.0), "p8": (3.6, 6.5, 10
 CT_PUMP_LIMITS = {"P2": (2.3, 4.0)}
 # (คีย์บอร์ด, ชื่อจุด, ชนิดปั๊ม, รหัสปั๊ม ct1, รหัสปั๊ม ct2, ชื่อสั้น)
 CT_SITES = [
-    ("A", "อาคาร A ห้องปั๊มน้ำ", "tr", "A1", "A2", "Transfer A"),
-    ("B", "อาคาร B ห้องปั๊มน้ำ", "tr", "B1", "B2", "Transfer B"),
-    ("C", "อาคาร C ห้องปั๊มน้ำ", "tr", "C1", "C2", "Transfer C"),
-    ("D", "อาคาร D ห้องปั๊มน้ำ", "tr", "D1", "D2", "Transfer D"),
-    ("UNDERGROUND", "ปั๊มสระว่ายน้ำใต้ดิน", "pu", "P1", "P2", "สระใต้ดิน"),
-    ("POOL8", "ปั๊มสระว่ายน้ำชั้น 8 อาคาร C", "p8", "S1", "S2", "สระชั้น 8"),
+    ("A", "อาคาร A ห้องปั๊มน้ำ", "tr", "A1", "A2", "ปั้มน้ำEBARA"),
+    ("B", "อาคาร B ห้องปั๊มน้ำ", "tr", "B1", "B2", "ปั้มน้ำEBARA"),
+    ("C", "อาคาร C ห้องปั๊มน้ำ", "tr", "C1", "C2", "ปั้มน้ำEBARA"),
+    ("D", "อาคาร D ห้องปั๊มน้ำ", "tr", "D1", "D2", "ปั้มน้ำEBARA"),
+    ("UNDERGROUND", "ปั๊มสระว่ายน้ำใต้ดิน", "pu", "P1", "P2", "ปั้มน้ำAquionics KAP300"),
+    ("POOL8", "ปั๊มสระว่ายน้ำชั้น 8 อาคาร C", "p8", "S1", "S2", "ปั้มน้ำAquionics KAP200"),
 ]
 CT_PUMPS = {}  # รหัสปั๊ม -> ข้อมูลปั๊ม
 for _k, _site, _typ, _p1, _p2, _short in CT_SITES:
@@ -5061,7 +5061,7 @@ CT_CSS = """
 .ct-al.hi { background:rgba(251,191,36,.08); border-color:rgba(251,191,36,.25); border-left-color:#fbbf24; }
 .ct-al small { display:block; color:#9db7cf; font-size:.75rem; }
 .ct-bars { display:grid; gap:6px; }
-.ct-bar { display:grid; grid-template-columns:8.5em minmax(0,1fr) 3.5em; gap:10px; align-items:center; font-size:.82rem; color:#9db7cf; }
+.ct-bar { display:grid; grid-template-columns:13em minmax(0,1fr) 3.5em; gap:10px; align-items:center; font-size:.82rem; color:#9db7cf; }
 .ct-bar .tr { height:12px; border-radius:6px; background:rgba(255,255,255,.06); overflow:hidden; }
 .ct-bar .tr i { display:block; height:100%; border-radius:6px; background:linear-gradient(90deg,#1f8fbf,#4fd1ff); }
 .ct-bar.p2 .tr i { background:linear-gradient(90deg,#1d7f63,#34d399); }
@@ -5307,7 +5307,7 @@ def render_ct_history():
         wait_tag = '<span class="ct-tag off">รอรับทราบ</span>'
         st.markdown('<table class="ct-table live"><thead><tr><th>เวลา</th><th>ปั๊ม</th><th>เหตุการณ์</th><th>ค่ากระแส</th><th>รับทราบ</th></tr></thead><tbody>'
                     + "".join(
-                        f'<tr><td>{esc(a["at"][5:16])}</td><td>{esc(CT_PUMPS.get(a["pump"], {}).get("name", a["pump"]))}</td>'
+                        f'<tr><td>{esc(a["at"][5:16])}</td><td>{esc(CT_PUMPS.get(a["pump"], {}).get("name", a["pump"]))} <small style="color:#6f8aa3">({esc(CT_PUMPS.get(a["pump"], {}).get("site", ""))})</small></td>'
                         f'<td><span class="ct-tag {a["kind"]}">{"กระแสต่ำ" if a["kind"] == "lo" else "กระแสสูง"}</span></td>'
                         f'<td>{_f1(a.get("amp", 0))} A</td>'
                         f'<td>{esc(a["ack_by"] + " " + a.get("ack_at", "")[11:16]) if a.get("ack_by") else wait_tag}</td></tr>'
