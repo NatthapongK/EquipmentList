@@ -6,13 +6,15 @@
 
 ใช้ร่วมกับ app.py (เธรดเบื้องหลัง) และ shift_alert_job.py (GitHub Actions) จึงห้าม import streamlit
 """
-from datetime import timedelta
+from datetime import date, timedelta
 
 import shift_alerts
 from shift_alerts import TZ_TH, DuplicateKeyError
 
 IDLE_WINDOW_MIN = 60     # ไม่เดินเลยนานเท่านี้ (นาที) ถึงแจ้ง
 IDLE_MIN_BUCKETS = 11    # ต้องมีข้อมูล CT อย่างน้อยกี่ช่อง 5 นาทีในช่วงนั้น (กันเตือนผิดตอนบอร์ดหลุด/แอปหลับ)
+# ช่วงนักศึกษากลับบ้าน ลูกบ้านไม่ค่อยอยู่ ปั๊มหยุดนานเป็นปกติ: งดเตือนถึง 4/1/2570 เริ่มเตือนวันที่ 5/1/2570
+IDLE_ALERT_START = date(2027, 1, 5)
 IDLE_PUMPS = {"A": ("A1", "A2"), "B": ("B1", "B2"), "C": ("C1", "C2"), "D": ("D1", "D2")}  # ตรงกับ CT_SITES ใน app.py
 
 
@@ -47,6 +49,8 @@ def _notify_idle(db, site, start, now, token, group_id):
 def run_pump_idle_checks(db, now, token, group_id, source="app"):
     """ตรวจทุกตึก คืนรายการ (ตึก, สถานะ) ของตึกที่ส่งแจ้งเตือนในรอบนี้"""
     now = now.astimezone(TZ_TH)
+    if now.date() < IDLE_ALERT_START:
+        return []
     start = now - timedelta(minutes=IDLE_WINDOW_MIN)
     # ช่อง 5 นาทีที่เริ่มหลังจุดเริ่มช่วง (ช่องแรกที่ครอบจุดเริ่มอาจมีการเดินก่อนช่วง จึงไม่นับ)
     since = start.strftime("%Y-%m-%d %H:%M")
