@@ -527,6 +527,7 @@ def ct_fault(pump_id, amp):
     return "lo" if amp < p["lo"] else "hi" if amp > p["hi"] else None
 
 CT_BACKWASH_HOURS = (6, 9)  # สระใต้ดินล้างย้อนกรอง 06:00-09:00 (เวลาไทย) กระแสต่ำเป็นปกติ: ไม่ส่ง LINE กระแสต่ำช่วงนี้
+CT_LO_HOLD_SEC = 60  # สระใต้ดิน: ส่ง LINE กระแสต่ำเมื่อต่ำค้างต่อเนื่องครบเวลานี้ (กันค่าตอนปั๊มกำลังเปิด/ปิด)
 CT_LINE_COOLDOWN_SEC = 600  # ส่ง LINE ซ้ำของปั๊มเดิมได้หลังผ่าน 10 นาที (กันแจ้งถี่ตอนกระแสแกว่งรอบเกณฑ์)
 _ct_line_last = {}           # รหัสปั๊ม -> epoch ที่ส่ง LINE ล่าสุด
 
@@ -563,7 +564,8 @@ def ct_store(rows, now_ts):
         if new_fault:
             db.pump_ct_alerts.insert_one({"at": dt.strftime("%Y-%m-%d %H:%M:%S"), "pump": pid,
                                           "kind": new_fault, "amp": round(amp, 2), "ack_by": "", "ack_at": ""})
-            ct_notify_line(pid, new_fault, amp, now_ts)
+            if not (new_fault == "lo" and CT_PUMPS[pid]["site_key"] == "UNDERGROUND"):
+                ct_notify_line(pid, new_fault, amp, now_ts)  # สระใต้ดินกระแสต่ำ: รอให้ต่ำค้างก่อน (ดู _on_ct)
     if ops:
         db.pump_ct.bulk_write(ops, ordered=False)
     if rt_ops:
@@ -629,6 +631,7 @@ class CentralIoTManager:
         self.raw_mqtt_feed = []
         self.ct_live = {}          # รหัสปั๊ม -> {"amp": แอมป์ล่าสุด, "ts": epoch ที่ได้รับ}
         self.ct_fault_state = {}   # รหัสปั๊ม -> สถานะผิดปกติล่าสุด ('lo'/'hi'/None) ใช้บันทึกเหตุเฉพาะตอนเริ่มผิดปกติ
+        self.ct_lo_since = {}      # รหัสปั๊มสระใต้ดิน -> epoch ที่เริ่มกระแสต่ำ (ยังไม่ส่ง LINE)
 
     def handle_ct(self, topic, msg, retained=False):
         """WaterAlarm/ct/<บอร์ด> : {"ct1": A, "ct2": A} -> ค่าสด + บันทึกลง MongoDB"""
@@ -643,7 +646,7 @@ class CentralIoTManager:
             return
         site = next(s for s in CT_SITES if s[0] == key)
         now_ts = time.time()
-        rows = []
+        rows, lo_held = [], []
         with self.lock:
             for ch, pid in ((1, site[3]), (2, site[4])):
                 v = data.get(f"ct{ch}")
@@ -656,8 +659,19 @@ class CentralIoTManager:
                 new_fault = fault if fault and self.ct_fault_state.get(pid) != fault else None
                 self.ct_fault_state[pid] = fault
                 rows.append((pid, float(v), run_s, new_fault))
+                if key == "UNDERGROUND":
+                    # กระแสต่ำต้องค้างต่อเนื่อง CT_LO_HOLD_SEC ขณะปั๊มเดิน จึงส่ง LINE ครั้งเดียวต่อรอบ
+                    if fault != "lo":
+                        self.ct_lo_since.pop(pid, None)
+                    elif new_fault == "lo":
+                        self.ct_lo_since[pid] = now_ts
+                    elif pid in self.ct_lo_since and now_ts - self.ct_lo_since[pid] >= CT_LO_HOLD_SEC:
+                        del self.ct_lo_since[pid]
+                        lo_held.append((pid, float(v)))
         if rows:
             ct_store(rows, now_ts)
+        for pid, amp in lo_held:
+            ct_notify_line(pid, "lo", amp, now_ts)
 
     def add_feed(self, topic, msg):
         now_s = get_now_str("%Y-%m-%d %H:%M:%S")
