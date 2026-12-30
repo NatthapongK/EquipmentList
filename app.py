@@ -526,15 +526,19 @@ def ct_fault(pump_id, amp):
         return None
     return "lo" if amp < p["lo"] else "hi" if amp > p["hi"] else None
 
+CT_BACKWASH_HOURS = (6, 9)  # สระใต้ดินล้างย้อนกรอง 06:00-09:00 (เวลาไทย) กระแสต่ำเป็นปกติ: ไม่ส่ง LINE กระแสต่ำช่วงนี้
 CT_LINE_COOLDOWN_SEC = 600  # ส่ง LINE ซ้ำของปั๊มเดิมได้หลังผ่าน 10 นาที (กันแจ้งถี่ตอนกระแสแกว่งรอบเกณฑ์)
 _ct_line_last = {}           # รหัสปั๊ม -> epoch ที่ส่ง LINE ล่าสุด
 
 def ct_notify_line(pid, kind, amp, now_ts):
     """แจ้งกระแสผิดปกติเข้ากลุ่ม LINE (ส่งในเธรดแยก ไม่ให้ MQTT ค้างรอ)"""
+    p = CT_PUMPS[pid]
+    if (kind == "lo" and p["site_key"] == "UNDERGROUND"
+            and CT_BACKWASH_HOURS[0] <= datetime.fromtimestamp(now_ts, TZ_TH).hour < CT_BACKWASH_HOURS[1]):
+        return
     if now_ts - _ct_line_last.get(pid, 0) < CT_LINE_COOLDOWN_SEC:
         return
     _ct_line_last[pid] = now_ts
-    p = CT_PUMPS[pid]
     place = f"ห้องปั๊มน้ำอาคาร {p['site_key']}" if p["site_key"] in ("A", "B", "C", "D") else p["site"]
     msg = (f"⚡ แจ้งเตือนกระแสปั๊มน้ำผิดปกติ {place} ปั๊มน้ำตัวที่ {p['ch']}\n"
            f"{'กระแสต่ำผิดปกติ อาจเดินตัวเปล่า (น้ำไม่มา)' if kind == 'lo' else 'กระแสสูงเกินเกณฑ์ อาจโหลดเกิน'}\n"
