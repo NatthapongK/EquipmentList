@@ -532,14 +532,23 @@ CT_LO_HOLD_SEC = 60  # สระใต้ดิน: ส่ง LINE กระแ�
 CT_LINE_COOLDOWN_SEC = 600  # ส่ง LINE ซ้ำของปั๊มเดิมได้หลังผ่าน 10 นาที (กันแจ้งถี่ตอนกระแสแกว่งรอบเกณฑ์)
 _ct_line_last = {}           # รหัสปั๊ม -> epoch ที่ส่ง LINE ล่าสุด
 
+def ct_lo_muted(pid, now_ts):
+    """ช่วงงดเหตุกระแสต่ำ (ไม่บันทึก pump_ct_alerts และไม่ส่ง LINE): ก่อน CT_LO_LINE_RESUME และสระใต้ดินช่วงล้างย้อน"""
+    dt = datetime.fromtimestamp(now_ts, TZ_TH)
+    return dt < CT_LO_LINE_RESUME or (CT_PUMPS[pid]["site_key"] == "UNDERGROUND"
+                                      and CT_BACKWASH_HOURS[0] <= dt.hour < CT_BACKWASH_HOURS[1])
+
+def ct_alert(pid, kind, amp, now_ts):
+    """บันทึกเหตุกระแสผิดปกติลง pump_ct_alerts แล้วแจ้ง LINE (กระแสต่ำช่วงงด: ไม่ทำทั้งสองอย่าง)"""
+    if kind == "lo" and ct_lo_muted(pid, now_ts):
+        return
+    db.pump_ct_alerts.insert_one({"at": datetime.fromtimestamp(now_ts, TZ_TH).strftime("%Y-%m-%d %H:%M:%S"), "pump": pid,
+                                  "kind": kind, "amp": round(amp, 2), "ack_by": "", "ack_at": ""})
+    ct_notify_line(pid, kind, amp, now_ts)
+
 def ct_notify_line(pid, kind, amp, now_ts):
     """แจ้งกระแสผิดปกติเข้ากลุ่ม LINE (ส่งในเธรดแยก ไม่ให้ MQTT ค้างรอ)"""
     p = CT_PUMPS[pid]
-    if kind == "lo" and datetime.fromtimestamp(now_ts, TZ_TH) < CT_LO_LINE_RESUME:
-        return
-    if (kind == "lo" and p["site_key"] == "UNDERGROUND"
-            and CT_BACKWASH_HOURS[0] <= datetime.fromtimestamp(now_ts, TZ_TH).hour < CT_BACKWASH_HOURS[1]):
-        return
     if now_ts - _ct_line_last.get(pid, 0) < CT_LINE_COOLDOWN_SEC:
         return
     _ct_line_last[pid] = now_ts
@@ -564,11 +573,8 @@ def ct_store(rows, now_ts):
                                      upsert=True))
         if run_s > 0:
             rt_ops.append(pymongo.UpdateOne({"_id": pid}, {"$inc": {"total_s": run_s}}, upsert=True))
-        if new_fault:
-            db.pump_ct_alerts.insert_one({"at": dt.strftime("%Y-%m-%d %H:%M:%S"), "pump": pid,
-                                          "kind": new_fault, "amp": round(amp, 2), "ack_by": "", "ack_at": ""})
-            if not (new_fault == "lo" and CT_PUMPS[pid]["site_key"] == "UNDERGROUND"):
-                ct_notify_line(pid, new_fault, amp, now_ts)  # สระใต้ดินกระแสต่ำ: รอให้ต่ำค้างก่อน (ดู _on_ct)
+        if new_fault and not (new_fault == "lo" and CT_PUMPS[pid]["site_key"] == "UNDERGROUND"):
+            ct_alert(pid, new_fault, amp, now_ts)  # สระใต้ดินกระแสต่ำ: รอให้ต่ำค้างก่อน (ดู _on_ct)
     if ops:
         db.pump_ct.bulk_write(ops, ordered=False)
     if rt_ops:
@@ -674,7 +680,7 @@ class CentralIoTManager:
         if rows:
             ct_store(rows, now_ts)
         for pid, amp in lo_held:
-            ct_notify_line(pid, "lo", amp, now_ts)
+            ct_alert(pid, "lo", amp, now_ts)
 
     def add_feed(self, topic, msg):
         now_s = get_now_str("%Y-%m-%d %H:%M:%S")
